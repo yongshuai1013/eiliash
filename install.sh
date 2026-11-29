@@ -57,14 +57,23 @@ mv "${TMP}" "${DEST}"
 chmod +x "${DEST}"
 echo "已安裝：${DEST}"
 
-# 6. 下一步
+# 6. 收尾：有配對檔就直接跑連線測試（probe）
+PAIRING="${HOME}/pairing.plist"
+if [ -f "${PAIRING}" ]; then
+  echo "找到配對檔：${PAIRING}"
+  echo "即將執行連線測試（probe）。請先確認 LocalDevVPN 已連上；若連線失敗會回結束碼 3。"
+  rc=0
+  "${DEST}" probe --pairing "${PAIRING}" || rc=$?
+  exit "${rc}"
+fi
+
 cat <<'EOF'
 
-下一步：
+還差配對檔，這次先到這裡：
 1. 配對檔請自行準備：用「檔案」App 把你的配對檔（.plist）放進 iSH，
    並改名為 pairing.plist、放在家目錄。
    （本腳本不下載、也不產生任何配對檔。）
 2. 連上 Wi-Fi，在 LocalDevVPN 按 Connect。
-3. 執行連線測試：
-     ~/eiliash probe --pairing ~/pairing.plist
+3. 重跑本腳本，就會接著執行連線測試（probe）。
 EOF
+exit 0
