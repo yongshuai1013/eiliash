@@ -15,13 +15,14 @@ StartService(com.apple.mobile.installation_proxy) 拿到埠。
 wget -qO- https://raw.githubusercontent.com/yongshuai1013/eiliash/main/install.sh | sh
 ```
 
-`install.sh` 會從本倉庫的 Release 下載二進制、驗 SHA-256、裝到家
-目錄，並印出下一步。腳本不下載、也不產生任何配對檔——配對檔請自
-行用「檔案」App 放進 iSH 並改名 `pairing.plist`。
+`install.sh` 會從本倉庫下載二進制、驗 SHA-256、裝到家目錄，並印
+出下一步。腳本不下載、也不產生任何配對檔——配對檔請自行用「檔案」
+App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- Release：`v0.1.0`，資產名 `eiliash`（x86_64 musl 全靜態，2,841,920 bytes）
+- 版本：`v0.1.0`；二進制即倉庫根目錄的 `eiliash` 檔（x86_64 musl 全靜態，2,841,920 bytes）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.0/eiliash
 - SHA-256：`f31877c968512833ad3a0dd8f880761f2be0fa3eb2c050afa3cd23897617fe39`
 
 ## 手動跑法（指令可直接貼）

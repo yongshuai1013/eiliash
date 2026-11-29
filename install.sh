@@ -5,7 +5,7 @@
 set -eu
 
 VERSION="v0.1.0"
-URL="https://github.com/yongshuai1013/eiliash/releases/download/${VERSION}/eiliash"
+URL="https://raw.githubusercontent.com/yongshuai1013/eiliash/${VERSION}/eiliash"
 SHA256="f31877c968512833ad3a0dd8f880761f2be0fa3eb2c050afa3cd23897617fe39"
 DEST="${HOME}/eiliash"
 TMP="${DEST}.download"
