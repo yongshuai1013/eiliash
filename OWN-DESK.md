@@ -113,3 +113,28 @@ PORT-DESK §2.1/2.2 定讞），a-Shell 又無公開的私有宿主綁定可供
 - 本機驗證：以本機 mock lockdownd（自寫、說真 lockdown 協議＋
   真 TLS）跑完整期一流程，只證明客戶端邏輯；真機變數（LocalDevVPN
   回環、真配對檔欄位形狀、裝置 TLS 口味）仍須永帥在 iSH 實跑一槍。
+
+## 8. 勘誤（2026-11-30）：期一首發架構錯誤，v0.1.1 改 i686
+
+- 事實：iSH 是 32 位 x86 宿主（其模擬環境只執行 i686 程式）。
+  本案頭前文寫 iSH 為 x86_64 宿主、目標定 `x86_64-unknown-linux-musl`
+  是我方規格錯誤，期一首發（v0.1.0）因此出了一個 iSH 永遠跑不了的
+  binary。
+- 真機槍證據（2026-11-30 10:02、iPhone 7／iSH、Alpine 3.14.3）：
+  install.sh 全鏈通過（下載 install.sh 與 binary、SHA-256 驗證通過、
+  安裝到 /root/eiliash、找到 /root/pairing.plist），但執行 binary 時
+  shell 報 `line 1: syntax error: unterminated quoted string`——exec
+  遭 ENOEXEC，shell 把 binary 當腳本讀。x86_64 binary 從未被執行；
+  期一四格的本機驗證是 x86_64 版對 mock 跑的，客戶端邏輯結論不變，
+  但「iSH 能跑這個 binary」從未成立。
+- 修法（v0.1.1）：目標改 `i686-unknown-linux-musl`；產物硬性四項
+  ——ELF 32-bit、Intel 80386、statically linked、ET_EXEC
+  （`relocation-model=static`＋`-no-pie`，不用 static-pie）。C 依賴
+  （ring）以 clang `-target i686-linux-musl`＋32 位 musl sysroot 編；
+  wrapper 在 `~/workspace/tools/musl/bin/i686-linux-musl-*`，重編
+  腳本 `installer/build-i686.sh`。
+- 本機重驗：本 VM 跑不了 32 位 binary（最小 32 位 C 程式同樣
+  segfault，屬 VM 限制、非 binary 缺陷），改以 qemu-i386 實跑新
+  binary 對 mock 四格全過（probe exit 0；mock 端確認 TLS 升級、
+  客戶端憑證有呈遞、StartService 回 Port 43210）。真機 iSH 實跑
+  仍待下一槍。

@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.0`；二進制即倉庫根目錄的 `eiliash` 檔（x86_64 musl 全靜態，2,841,920 bytes）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.0/eiliash
-- SHA-256：`f31877c968512833ad3a0dd8f880761f2be0fa3eb2c050afa3cd23897617fe39`
+- 版本：`v0.1.1`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，2,328,876 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.1/eiliash
+- SHA-256：`aa05823c5fec87dcb2df664c5eb3260b36c6daf7b61b850eea46419150c8ebd1`
 
 ## 手動跑法（指令可直接貼）
 
@@ -61,7 +61,8 @@ PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 
 ## 重編
 
-源碼在 `installer/`，`installer/build.sh` 一鍵重編（工具鏈：rustup
-musl target ＋ clang/llvm wrapper）。
+源碼在 `installer/`，`installer/build-i686.sh` 一鍵重編 iSH 版
+（i686-unknown-linux-musl；工具鏈：rustup musl target ＋ clang/llvm
+wrapper）。`installer/build.sh` 是 x86_64 版，iSH 跑不了、勿裝。
 本機驗證：`installer/tests/` 有 mock lockdownd 與合成配對檔產生器，
 期一流程已對 mock 全程跑通（含真 TLS）。
