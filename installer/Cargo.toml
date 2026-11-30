@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"
@@ -21,6 +21,12 @@ idevice = { version = "0.1.68", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["full"] }
 plist = "1"
+# probe --diag only (STARTSESSION-DESK §6): idevice's tracing output, and a
+# hand-rolled TLS upgrade for the A/B switches. The default probe path does
+# not touch these; idevice still does all of its protocol work.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [profile.release]
 strip = true

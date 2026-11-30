@@ -19,19 +19,22 @@ use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
 use idevice::services::lockdown::LockdownClient;
 
+mod diag;
+
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> ! {
-    eprintln!("usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--service <name>]");
+    eprintln!("usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--service <name>] [--diag]");
     std::process::exit(64);
 }
 
-struct Args {
+pub(crate) struct Args {
     pairing: PathBuf,
     addr: IpAddr,
     service: String,
+    diag: bool,
 }
 
 fn parse_args() -> Args {
@@ -42,6 +45,7 @@ fn parse_args() -> Args {
     let mut pairing: Option<PathBuf> = None;
     let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
     let mut service = DEFAULT_SERVICE.to_string();
+    let mut diag = false;
     let mut i = 2;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -60,6 +64,9 @@ fn parse_args() -> Args {
                 i += 1;
                 service = argv.get(i).unwrap_or_else(|| usage()).clone();
             }
+            "--diag" => {
+                diag = true;
+            }
             _ => usage(),
         }
         i += 1;
@@ -68,11 +75,15 @@ fn parse_args() -> Args {
         pairing: pairing.unwrap_or_else(|| usage()),
         addr,
         service,
+        diag,
     }
 }
 
 async fn run() -> i32 {
     let args = parse_args();
+    if args.diag {
+        return diag::run(&args).await;
+    }
 
     // Rung 1: the pairing file.
     let pairing = match PairingFile::read_from_file(&args.pairing) {

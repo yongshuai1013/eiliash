@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.1`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，2,328,876 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.1/eiliash
-- SHA-256：`aa05823c5fec87dcb2df664c5eb3260b36c6daf7b61b850eea46419150c8ebd1`
+- 版本：`v0.1.2`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,243,444 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.2/eiliash
+- SHA-256：`5faa6d5afe51118185b5c9891a7dc552491c4c66b9c455634d138a0b4ede742e`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,6 +50,15 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
+## 量測模式（v0.1.2 起）
+
+`./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
+diag 額外開 idevice 的 tracing（全文 XML 走 stderr）、錯誤印 Debug
+（露出 io kind），再以手寫明文段逐包逐 read 量測（QueryType →
+GetValue → StartSession，長度＋本體單次合併寫入），明文全過才跑
+TLS A/B（基線／1.2-only／附根鏈／去 SNI）。結束碼 6 ＝ 明文段全過
+但 TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
+
 ## 結束碼
 
 - 0 ＝ 四格全過
@@ -57,6 +66,7 @@ PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 - 3 ＝ 連不到 62078（第 2 格；先查 LocalDevVPN 與 Wi-Fi）
 - 4 ＝ StartSession 或 TLS 升級失敗（第 3 格）
 - 5 ＝ StartService 沒給埠（第 4 格）
+- 6 ＝ 僅 --diag：明文段全過、TLS 基線形失敗
 - 64 ＝ 用法錯誤
 
 ## 重編
