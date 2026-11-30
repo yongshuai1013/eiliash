@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.2`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,243,444 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.2/eiliash
-- SHA-256：`5faa6d5afe51118185b5c9891a7dc552491c4c66b9c455634d138a0b4ede742e`
+- 版本：`v0.1.3`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,379,148 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.3/eiliash
+- SHA-256：`48b13e58f7562f83dba0d78dce2f56f06d6e5df622b61e19f9f367d9b128ee4b`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,14 +50,21 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起）
+## 量測模式（v0.1.2 起；v0.1.3 二輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
-diag 額外開 idevice 的 tracing（全文 XML 走 stderr）、錯誤印 Debug
-（露出 io kind），再以手寫明文段逐包逐 read 量測（QueryType →
-GetValue → StartSession，長度＋本體單次合併寫入），明文全過才跑
-TLS A/B（基線／1.2-only／附根鏈／去 SNI）。結束碼 6 ＝ 明文段全過
-但 TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
+diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
+只印指紋不印鑰），再開 idevice 的 tracing（全文 XML 走 stderr）、
+錯誤印 Debug（露出 io kind），以手寫明文段逐包逐 read 量測
+（QueryType → GetValue → StartSession，長度＋本體單次合併寫入），
+另有 2.3 KB 墊包寫入探針（獨立連線、獨立判讀）。明文全過才跑
+TLS 量測：全部嘗試走位元組計數流（握手死時 received=0 ＝ 裝置
+沒回半個字就關線；received 約 1–2 KB ＝ 裝置證書環節才棄連），
+形狀共六種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
+去 SNI／tls-d 極簡 hello（1.2、兩支 GCM suite、kx 只留 P-256、
+resumption 關）／tls-e 阻塞 io（std socket＋同步 rustls、基線
+config）。結束碼 6 ＝ 明文段全過但 TLS 基線形握手失敗（看
+DIAG SUMMARY 行分開關生死）。
 
 ## 結束碼
 

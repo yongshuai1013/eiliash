@@ -1,6 +1,11 @@
-//! `probe --diag`: measurement mode specified by STARTSESSION-DESK §6.
+//! `probe --diag`: measurement mode specified by STARTSESSION-DESK §6,
+//! extended by TLS-DESK §5 (round 2, v0.1.3).
 //!
-//! The default `probe` path is untouched. Diag runs three phases:
+//! The default `probe` path is untouched. Diag runs:
+//!   0. a pairing self-check (TLS-DESK §3): the PEM block labels of
+//!      HostPrivateKey, which key container from_pem_slice actually
+//!      picks, and whether that key's public key matches the host
+//!      certificate's (fingerprints only, never key material);
 //!   A. the idevice path again, but with idevice's own tracing subscriber
 //!      switched on (its send_plist/read_plist debug! the full XML both
 //!      ways) and errors printed as Debug so the io kind shows;
@@ -10,16 +15,29 @@
 //!      (idevice writes in pieces; this is the control), every read()
 //!      logged with sequence number, byte count / error kind, and the
 //!      elapsed milliseconds since connect;
-//!   C. only if B completes: TLS upgrades with A/B switches — baseline
-//!      (idevice's shape) on B's own connection, then (a) TLS 1.2 only,
-//!      (b) client chain leaf+root, (c) no SNI — each on a fresh
-//!      connection that re-runs the plaintext segment quietly.
+//!   B2. a padded-write probe on its own connection (a ~2.3 KB QueryType,
+//!      before any StartSession on that connection; run between A and B
+//!      so no diag connection is held open during it), reported
+//!      separately so it cannot pollute phase B's verdict (TLS-DESK §4);
+//!   C. only if B completes: TLS upgrades — baseline (idevice's shape)
+//!      on B's own connection, then (a) TLS 1.2 only, (b) client chain
+//!      leaf+root, (c) no SNI, (d) minimal hello (TLS-DESK §5.3), each
+//!      on a fresh connection that re-runs the plaintext segment
+//!      quietly; every attempt rides a byte-counting stream so the EOF
+//!      position (0 bytes back vs a full server flight) is measured;
+//!      finally (e) a blocking-io attempt: std TcpStream + hand-written
+//!      plaintext + synchronous rustls with the baseline config
+//!      (TLS-DESK §5.4).
 //!
 //! Output split: tracing goes to stderr (filter = $EILIASH_LOG, default
 //! "debug", ANSI off); diag's own lines go to stdout.
 
 use std::io;
-use std::sync::Arc;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream as StdTcpStream;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use idevice::pairing_file::PairingFile;
@@ -27,7 +45,7 @@ use idevice::provider::TcpProvider;
 use idevice::services::lockdown::LockdownClient;
 use idevice::IdeviceService;
 use plist::{Dictionary, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -48,6 +66,318 @@ fn init_tracing() {
         .with_writer(io::stderr)
         .with_ansi(false)
         .try_init();
+}
+
+// ---------------------------------------------------------------------------
+// Pairing self-check (TLS-DESK §3). Fingerprints are SHA-256 over the
+// DER SubjectPublicKeyInfo; the key side rebuilds the SPKI from the
+// public components inside the very key container that
+// PrivateKeyDer::from_pem_slice selects (the first key-labelled PEM
+// section — the same key the TLS stack will use). No private-key
+// material is ever printed.
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn fp16(spki_der: &[u8]) -> String {
+    hex(&sha256(spki_der)[..8])
+}
+
+/// One DER TLV: (tag, header length, content length). None if truncated.
+fn der_tlv(b: &[u8]) -> Option<(u8, usize, usize)> {
+    if b.len() < 2 {
+        return None;
+    }
+    let tag = b[0];
+    let l0 = b[1] as usize;
+    if l0 < 0x80 {
+        Some((tag, 2, l0))
+    } else {
+        let n = l0 & 0x7f;
+        if n == 0 || n > 2 || b.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | b[2 + i] as usize;
+        }
+        Some((tag, 2 + n, len))
+    }
+}
+
+/// Content slice of the TLV starting at `off`.
+fn der_content(b: &[u8], off: usize) -> Option<&[u8]> {
+    let (_, hdr, len) = der_tlv(&b[off..])?;
+    b.get(off + hdr..off + hdr + len)
+}
+
+/// Full TLV slice starting at `off`.
+fn der_full(b: &[u8], off: usize) -> Option<&[u8]> {
+    let (_, hdr, len) = der_tlv(&b[off..])?;
+    b.get(off..off + hdr + len)
+}
+
+/// Offset just past the TLV starting at `off`.
+fn der_next(b: &[u8], off: usize) -> Option<usize> {
+    let (_, hdr, len) = der_tlv(&b[off..])?;
+    Some(off + hdr + len)
+}
+
+fn der_encode_len(len: usize) -> Vec<u8> {
+    if len < 0x80 {
+        vec![len as u8]
+    } else if len < 256 {
+        vec![0x81, len as u8]
+    } else {
+        vec![0x82, (len >> 8) as u8, len as u8]
+    }
+}
+
+fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&der_encode_len(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+/// Extract the SPKI TLV from a DER certificate.
+fn cert_spki(cert: &[u8]) -> Option<&[u8]> {
+    let tbs_full = der_full(cert, 0)?; // Certificate SEQUENCE content offset differs; walk properly:
+    let (_, chdr, _) = der_tlv(cert)?;
+    let tbs_off = chdr; // first child = tbsCertificate
+    let (_, thdr, _) = der_tlv(&cert[tbs_off..])?;
+    let mut p = tbs_off + thdr; // first child of tbs
+    // optional [0] explicit version
+    if cert.get(p) == Some(&0xa0) {
+        p = der_next(cert, p)?;
+    }
+    // serial, signature algId, issuer, validity, subject: skip 5
+    for _ in 0..5 {
+        p = der_next(cert, p)?;
+    }
+    let _ = tbs_full;
+    der_full(cert, p)
+}
+
+/// (n TLV, e TLV) from a PKCS#1 RSAPrivateKey SEQUENCE content.
+fn rsa_pub_from_pkcs1(seq_content: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let version_end = der_next(seq_content, 0)?; // version INTEGER
+    let n_end = der_next(seq_content, version_end)?;
+    let n = der_full(seq_content, version_end)?.to_vec();
+    let e = der_full(seq_content, n_end)?.to_vec();
+    Some((n, e))
+}
+
+fn rsa_spki(n_tlv: &[u8], e_tlv: &[u8]) -> Vec<u8> {
+    // algId: SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }
+    let alg = der_wrap(0x30, &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+    let mut key_seq_content = n_tlv.to_vec();
+    key_seq_content.extend_from_slice(e_tlv);
+    let key_seq = der_wrap(0x30, &key_seq_content);
+    let mut bit_content = vec![0u8]; // 0 unused bits
+    bit_content.extend_from_slice(&key_seq);
+    let bits = der_wrap(0x03, &bit_content);
+    let mut spki_content = alg;
+    spki_content.extend_from_slice(&bits);
+    der_wrap(0x30, &spki_content)
+}
+
+/// Build the SPKI DER for the public key inside a private-key container.
+/// Returns (spki, description) or None when the shape is not understood.
+fn key_spki(key: &rustls::pki_types::PrivateKeyDer<'_>) -> Option<(Vec<u8>, String)> {
+    use rustls::pki_types::PrivateKeyDer as K;
+    match key {
+        K::Pkcs1(der) => {
+            let content = der_content(der.secret_pkcs1_der(), 0)?;
+            let (n, e) = rsa_pub_from_pkcs1(content)?;
+            Some((rsa_spki(&n, &e), "PKCS#1 RSA".to_string()))
+        }
+        K::Pkcs8(der) => {
+            let content = der_content(der.secret_pkcs8_der(), 0)?;
+            let v_end = der_next(content, 0)?; // version
+            let alg_full = der_full(content, v_end)?.to_vec(); // algId TLV
+            let oct_off = der_next(content, v_end)?;
+            let inner = der_content(content, oct_off)?; // privateKey bytes
+            // RSA: inner is a PKCS#1 SEQUENCE.
+            if let Some(ic) = der_content(inner, 0) {
+                if let Some((n, e)) = rsa_pub_from_pkcs1(ic) {
+                    return Some((rsa_spki(&n, &e), "PKCS#8 RSA".to_string()));
+                }
+            }
+            // EC: inner is SEC1; its [1] publicKey may be present.
+            if let Some(ic) = der_content(inner, 0) {
+                let mut p = der_next(ic, 0)?; // version
+                p = der_next(ic, p)?; // privateKey OCTET STRING
+                while p < ic.len() {
+                    let (tag, hdr, len) = der_tlv(&ic[p..])?;
+                    if tag == 0xa1 {
+                        let bit_content = &ic[p + hdr..p + hdr + len];
+                        if bit_content.len() > 1 {
+                            let mut bits = vec![0u8];
+                            bits.extend_from_slice(&bit_content[1..]);
+                            let mut spki_content = alg_full;
+                            spki_content.extend_from_slice(&der_wrap(0x03, &bits));
+                            return Some((der_wrap(0x30, &spki_content), "PKCS#8 EC".to_string()));
+                        }
+                    }
+                    p += hdr + len;
+                }
+            }
+            None
+        }
+        K::Sec1(der) => {
+            let content = der_content(der.secret_sec1_der(), 0)?;
+            let mut p = der_next(content, 0)?; // version
+            p = der_next(content, p)?; // privateKey OCTET STRING
+            let mut curve_oid: Option<Vec<u8>> = None;
+            let mut point: Option<Vec<u8>> = None;
+            while p < content.len() {
+                let (tag, hdr, len) = der_tlv(&content[p..])?;
+                let body = &content[p + hdr..p + hdr + len];
+                if tag == 0xa0 {
+                    curve_oid = Some(body.to_vec()); // parameters TLV content (OID TLV inside)
+                    if let Some(oid_full) = der_full(body, 0) {
+                        curve_oid = Some(oid_full.to_vec());
+                    }
+                } else if tag == 0xa1 && body.len() > 1 {
+                    point = Some(body[1..].to_vec());
+                }
+                p += hdr + len;
+            }
+            let oid = curve_oid?;
+            let point = point?;
+            // algId: SEQUENCE { OID 1.2.840.10045.2.1 (ecPublicKey), curve OID }
+            let mut alg_content = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+            alg_content.extend_from_slice(&oid);
+            let alg = der_wrap(0x30, &alg_content);
+            let mut bits = vec![0u8];
+            bits.extend_from_slice(&point);
+            let mut spki_content = alg;
+            spki_content.extend_from_slice(&der_wrap(0x03, &bits));
+            Some((der_wrap(0x30, &spki_content), "SEC1 EC".to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn pem_labels(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if let Some(label) = rest.strip_suffix("-----") {
+                out.push(label.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Runs the pairing self-check; returns "MATCH" / "MISMATCH" /
+/// "UNDETERMINED" for the summary line.
+fn pairing_self_check(pairing: &PairingFile) -> String {
+    println!("-- diag phase 0: pairing self-check (public fingerprints only) --");
+    let raw = &pairing.host_private_key;
+    let labels = pem_labels(raw);
+    println!(
+        "[selfcheck] HostPrivateKey: {} raw bytes, PEM blocks in order: {labels:?}",
+        raw.len()
+    );
+    let key = match rustls::pki_types::PrivateKeyDer::from_pem_slice(raw) {
+        Ok(k) => k,
+        Err(e) => {
+            println!("[selfcheck] from_pem_slice FAILED: {e:?} (TLS would die before any handshake)");
+            return "UNDETERMINED".to_string();
+        }
+    };
+    let kind = match &key {
+        rustls::pki_types::PrivateKeyDer::Pkcs1(_) => "PKCS#1",
+        rustls::pki_types::PrivateKeyDer::Pkcs8(_) => "PKCS#8",
+        rustls::pki_types::PrivateKeyDer::Sec1(_) => "SEC1",
+        _ => "other",
+    };
+    println!("[selfcheck] from_pem_slice selects: {kind} container");
+    let cert_der = pairing.host_certificate.as_ref();
+    let cert_fp = cert_spki(cert_der).map(|s| fp16(s));
+    if let Some(rfp) = cert_spki(pairing.root_certificate.as_ref()).map(|s| fp16(s)) {
+        println!("[selfcheck] RootCertificate SPKI sha256[0..8]: {rfp}");
+        if let Some(cf) = &cert_fp {
+            if *cf == rfp {
+                println!("[selfcheck] WARNING: host certificate IS the root certificate (the pairing's HostCertificate field does not hold a distinct leaf)");
+            }
+        }
+    }
+    match (cert_fp, key_spki(&key)) {
+        (Some(cf), Some((spki, desc))) => {
+            let kf = fp16(&spki);
+            println!("[selfcheck] HostCertificate SPKI sha256[0..8]: {cf}");
+            println!("[selfcheck] key-derived SPKI ({desc}) sha256[0..8]: {kf}");
+            if cf == kf {
+                println!("[selfcheck] verdict: MATCH (the key TLS will use belongs to the host certificate)");
+                "MATCH".to_string()
+            } else {
+                println!("[selfcheck] verdict: MISMATCH (TLS will sign CertificateVerify with a key that does NOT match the host certificate — the device must reject the handshake)");
+                "MISMATCH".to_string()
+            }
+        }
+        _ => {
+            println!("[selfcheck] verdict: UNDETERMINED (could not extract one of the public keys)");
+            "UNDETERMINED".to_string()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -102,13 +432,15 @@ struct Variant {
     tls12_only: bool,
     with_root: bool,
     no_sni: bool,
+    minimal: bool,
 }
 
-const VARIANTS: [Variant; 4] = [
-    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false },
-    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false },
-    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false },
-    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true },
+const VARIANTS: [Variant; 5] = [
+    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false },
+    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false },
+    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false },
+    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false },
+    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true },
 ];
 
 fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
@@ -127,7 +459,48 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
     } else {
         vec![pairing.host_certificate.clone()]
     };
-    let builder = if v.tls12_only {
+    let builder = if v.minimal {
+        // TLS-DESK §5.3: trimmed provider — two cipher suites, one kx
+        // group, signature-algorithm mapping cut to the RSA family —
+        // and resumption disabled (no session-ticket / PSK extensions).
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![
+            rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ];
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+        let base = provider.signature_verification_algorithms;
+        let filtered: Vec<_> = base
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| {
+                matches!(
+                    scheme,
+                    rustls::SignatureScheme::RSA_PKCS1_SHA256
+                        | rustls::SignatureScheme::RSA_PKCS1_SHA384
+                        | rustls::SignatureScheme::RSA_PKCS1_SHA512
+                        | rustls::SignatureScheme::RSA_PSS_SHA256
+                        | rustls::SignatureScheme::RSA_PSS_SHA384
+                        | rustls::SignatureScheme::RSA_PSS_SHA512
+                )
+            })
+            .cloned()
+            .collect();
+        let mapping = Box::leak(filtered.into_boxed_slice());
+        provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
+            all: base.all,
+            mapping,
+        };
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| format!("minimal provider versions: {e:?}"))?
+            .with_root_certificates(root_store)
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| format!("client config: {e:?}"))?;
+        config.resumption = rustls::client::Resumption::disabled();
+        config.dangerous().set_certificate_verifier(Arc::new(NoVerify));
+        return Ok(config);
+    } else if v.tls12_only {
         rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
     } else {
         rustls::ClientConfig::builder()
@@ -141,6 +514,116 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
 }
 
 use rustls::pki_types::pem::PemObject;
+
+// ---------------------------------------------------------------------------
+// Byte-counting stream (TLS-DESK §1/§4): wraps the TCP stream under a
+// TLS attempt and records every write/read size with elapsed ms, so an
+// EOF can be placed: 0 bytes received = the peer closed without
+// answering the ClientHello; a full server flight received = the peer
+// closed later, at the client-certificate stage.
+
+#[derive(Default)]
+struct IoLog {
+    events: Vec<String>,
+    sent: usize,
+    received: usize,
+}
+
+struct CountingStream {
+    inner: TcpStream,
+    t0: Instant,
+    log: Arc<Mutex<IoLog>>,
+}
+
+impl CountingStream {
+    fn new(inner: TcpStream) -> (Self, Arc<Mutex<IoLog>>) {
+        let log = Arc::new(Mutex::new(IoLog::default()));
+        (
+            CountingStream {
+                inner,
+                t0: Instant::now(),
+                log: log.clone(),
+            },
+            log,
+        )
+    }
+
+    fn record(&self, ev: String, sent: usize, received: usize) {
+        let mut log = self.log.lock().unwrap();
+        log.sent += sent;
+        log.received += received;
+        log.events.push(ev);
+    }
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let ms = self.t0.elapsed().as_millis();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = buf.filled().len() - before;
+                if n == 0 {
+                    self.record(format!("read 0 = EOF at +{ms} ms"), 0, 0);
+                } else {
+                    self.record(format!("read {n} at +{ms} ms"), 0, n);
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let ms = self.t0.elapsed().as_millis();
+        match Pin::new(&mut self.inner).poll_write(cx, data) {
+            Poll::Ready(Ok(n)) => {
+                self.record(format!("write {n} (of {} offered) at +{ms} ms", data.len()), n, 0);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn print_io_log(tag: &str, log: &Arc<Mutex<IoLog>>) {
+    let log = log.lock().unwrap();
+    for ev in &log.events {
+        println!("[{tag} io] {ev}");
+    }
+    println!(
+        "[{tag} io] totals: sent {} bytes, received {} bytes",
+        log.sent, log.received
+    );
+    if log.received == 0 {
+        println!(
+            "[{tag} io] reading: EOF with 0 bytes received — peer closed without answering the ClientHello (died before ServerHello)"
+        );
+    } else {
+        println!(
+            "[{tag} io] reading: {} bytes received before the end — a server flight arrived; death is at/after the client-certificate stage",
+            log.received
+        );
+    }
+}
 
 async fn tls_attempt(
     stream: TcpStream,
@@ -156,7 +639,8 @@ async fn tls_attempt(
         rustls::pki_types::ServerName::try_from("Device")
             .map_err(|e| format!("server name: {e:?}"))?
     };
-    match timeout(STEP_TIMEOUT, connector.connect(server_name, stream)).await {
+    let (counted, log) = CountingStream::new(stream);
+    let r = match timeout(STEP_TIMEOUT, connector.connect(server_name, counted)).await {
         Ok(Ok(s)) => {
             let (_, conn) = s.get_ref();
             Ok(format!(
@@ -167,7 +651,9 @@ async fn tls_attempt(
         }
         Ok(Err(e)) => Err(format!("{e:?}")),
         Err(_) => Err(format!("TIMED OUT after {} s", STEP_TIMEOUT.as_secs())),
-    }
+    };
+    print_io_log(v.tag, &log);
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -434,10 +920,246 @@ async fn manual_segment(args: &Args, pairing: &PairingFile, verbose: bool) -> Re
 }
 
 // ---------------------------------------------------------------------------
+// Padded-write probe (TLS-DESK §4): its own connection, a QueryType
+// padded with an inert key to ~2.3 KB, sent before any StartSession on
+// that connection. Reported on its own line; never folded into phase
+// B's verdict.
+
+async fn pad_probe(args: &Args) -> String {
+    println!("-- diag phase B2: padded-write probe (own connection, ~2.3 KB QueryType) --");
+    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((args.addr, PORT))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            println!("[pad] connect FAILED: kind={:?} ({e:?})", e.kind());
+            return "CONNECT-FAILED".to_string();
+        }
+        Err(_) => {
+            println!("[pad] connect TIMED OUT");
+            return "CONNECT-TIMEOUT".to_string();
+        }
+    };
+    let mut q = Dictionary::new();
+    q.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    q.insert("Request".to_string(), Value::String("QueryType".to_string()));
+    q.insert("DiagPad".to_string(), Value::String("A".repeat(2048)));
+    let body = xml_of(&q);
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    let total = frame.len();
+    let t0 = Instant::now();
+    if let Err(e) = timeout(IO_TIMEOUT, stream.write_all(&frame)).await {
+        println!("[pad] write of {total} bytes FAILED: {e:?}");
+        return "WRITE-FAILED".to_string();
+    }
+    println!("[pad] wrote {total} bytes in one write at +{} ms", t0.elapsed().as_millis());
+    let mut hdr = [0u8; 4];
+    match timeout(IO_TIMEOUT, stream.read_exact(&mut hdr)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            println!("[pad] read header FAILED after write: kind={:?} ({e:?}) at +{} ms", e.kind(), t0.elapsed().as_millis());
+            return "READ-FAILED".to_string();
+        }
+        Err(_) => {
+            println!("[pad] read header TIMED OUT at +{} ms", t0.elapsed().as_millis());
+            return "READ-TIMEOUT".to_string();
+        }
+    }
+    let len = u32::from_be_bytes(hdr) as usize;
+    let mut body = vec![0u8; len];
+    match timeout(IO_TIMEOUT, stream.read_exact(&mut body)).await {
+        Ok(Ok(_)) => {
+            println!(
+                "[pad] response: {} body bytes at +{} ms (large write + response both fine)",
+                len,
+                t0.elapsed().as_millis()
+            );
+            "OK".to_string()
+        }
+        Ok(Err(e)) => {
+            println!("[pad] read body FAILED: kind={:?} ({e:?})", e.kind());
+            "READ-FAILED".to_string()
+        }
+        Err(_) => {
+            println!("[pad] read body TIMED OUT");
+            "READ-TIMEOUT".to_string()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tls-e (TLS-DESK §5.4): blocking-io attempt. std TcpStream, hand-written
+// plaintext segment, then a synchronous rustls ClientConnection with the
+// baseline (tls-0) config, all through a byte-counting io wrapper. The
+// hypothesis under test: tokio/mio async io on iSH's emulated kernel is
+// itself the problem; blocking io is the shape iSH proves daily.
+
+struct CountIo {
+    inner: StdTcpStream,
+    t0: Instant,
+    sent: usize,
+    received: usize,
+    events: Vec<String>,
+}
+
+impl CountIo {
+    fn ms(&self) -> u128 {
+        self.t0.elapsed().as_millis()
+    }
+}
+
+impl io::Read for CountIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(0) => {
+                self.events.push(format!("read 0 = EOF at +{} ms", self.ms()));
+                Ok(0)
+            }
+            Ok(n) => {
+                self.received += n;
+                self.events.push(format!("read {n} at +{} ms", self.ms()));
+                Ok(n)
+            }
+            Err(e) => {
+                self.events.push(format!("read ERROR kind={:?} at +{} ms", e.kind(), self.ms()));
+                Err(e)
+            }
+        }
+    }
+}
+
+impl io::Write for CountIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(n) => {
+                self.sent += n;
+                self.events.push(format!("write {n} (of {} offered) at +{} ms", buf.len(), self.ms()));
+                Ok(n)
+            }
+            Err(e) => {
+                self.events.push(format!("write ERROR kind={:?} at +{} ms", e.kind(), self.ms()));
+                Err(e)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn std_send_frame(io: &mut CountIo, dict: &Dictionary) -> Result<(), String> {
+    let body = xml_of(dict);
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    io.write_all(&frame).map_err(|e| format!("write: {e:?}"))
+}
+
+fn std_recv_dict(io: &mut CountIo) -> Result<Dictionary, String> {
+    let mut hdr = [0u8; 4];
+    io.read_exact(&mut hdr).map_err(|e| format!("read header: {e:?}"))?;
+    let len = u32::from_be_bytes(hdr);
+    if len == 0 || len > MAX_FRAME {
+        return Err(format!("implausible frame length {len}"));
+    }
+    let mut body = vec![0u8; len as usize];
+    io.read_exact(&mut body).map_err(|e| format!("read body: {e:?}"))?;
+    match Value::from_reader_xml(&body[..]) {
+        Ok(Value::Dictionary(d)) => Ok(d),
+        Ok(other) => Err(format!("response is not a dictionary: {other:?}")),
+        Err(e) => Err(format!("parse: {e:?}")),
+    }
+}
+
+fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<String, String>, Vec<String>, usize, usize) {
+    let mut events: Vec<String> = Vec::new();
+    let fail = |events: Vec<String>, msg: String| (Err(msg), events, 0, 0);
+    let sock = match StdTcpStream::connect_timeout(&(addr, PORT).into(), CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => return fail(events, format!("connect: {e:?}")),
+    };
+    let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
+    let mut io = CountIo {
+        inner: sock,
+        t0: Instant::now(),
+        sent: 0,
+        received: 0,
+        events: Vec::new(),
+    };
+    macro_rules! step {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(m) => {
+                    let (s, r) = (io.sent, io.received);
+                    return (Err(m), io.events, s, r);
+                }
+            }
+        };
+    }
+    let mut q = Dictionary::new();
+    q.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    q.insert("Request".to_string(), Value::String("QueryType".to_string()));
+    step!(std_send_frame(&mut io, &q));
+    step!(std_recv_dict(&mut io));
+    let mut g = Dictionary::new();
+    g.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    g.insert("Request".to_string(), Value::String("GetValue".to_string()));
+    g.insert("Key".to_string(), Value::String("ProductVersion".to_string()));
+    step!(std_send_frame(&mut io, &g));
+    step!(std_recv_dict(&mut io));
+    let mut s = Dictionary::new();
+    s.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    s.insert("Request".to_string(), Value::String("StartSession".to_string()));
+    s.insert("HostID".to_string(), Value::String(pairing.host_id.clone()));
+    s.insert("SystemBUID".to_string(), Value::String(pairing.system_buid.clone()));
+    step!(std_send_frame(&mut io, &s));
+    let resp = step!(std_recv_dict(&mut io));
+    if !matches!(resp.get("EnableSessionSSL"), Some(Value::Boolean(true))) {
+        let (sn, rc) = (io.sent, io.received);
+        return (Err(format!("StartSession response: EnableSessionSSL = {:?}", resp.get("EnableSessionSSL"))), io.events, sn, rc);
+    }
+    events.append(&mut io.events);
+    let plain_sent = io.sent;
+    let plain_recv = io.received;
+    // Reset counters so the printed io log covers the handshake only.
+    io.sent = 0;
+    io.received = 0;
+    let config = match build_config(pairing, &VARIANTS[0]) {
+        Ok(c) => Arc::new(c),
+        Err(e) => return (Err(format!("config: {e}")), events, plain_sent, plain_recv),
+    };
+    let server_name = match rustls::pki_types::ServerName::try_from("Device") {
+        Ok(n) => n,
+        Err(e) => return (Err(format!("server name: {e:?}")), events, plain_sent, plain_recv),
+    };
+    let mut conn = match rustls::ClientConnection::new(config, server_name) {
+        Ok(c) => c,
+        Err(e) => return (Err(format!("client connection: {e:?}")), events, plain_sent, plain_recv),
+    };
+    let hs = loop {
+        match conn.complete_io(&mut io) {
+            Ok(_) => {
+                if !conn.is_handshaking() {
+                    break Ok(format!(
+                        "handshake OK (blocking io), negotiated version {:?}, cipher {:?}",
+                        conn.protocol_version(),
+                        conn.negotiated_cipher_suite()
+                    ));
+                }
+            }
+            Err(e) => break Err(format!("complete_io: {e:?}")),
+        }
+    };
+    events.append(&mut io.events);
+    (hs, events, io.sent, io.received)
+}
+
+// ---------------------------------------------------------------------------
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode (STARTSESSION-DESK §6) ==");
+    println!("== eiliash probe --diag: measurement mode round 2 (STARTSESSION-DESK §6 + TLS-DESK §5) ==");
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -453,44 +1175,65 @@ pub async fn run(args: &Args) -> i32 {
         pairing.system_buid,
         pairing.udid.clone().unwrap_or_else(|| "(none)".into()),
     );
+    let selfcheck = pairing_self_check(&pairing);
 
     println!("-- diag phase A: idevice path (connect + start_session), tracing on, Debug errors --");
+    // idevice unwraps its client-config build (a key/cert mismatch inside
+    // the pairing panics instead of erroring), so phase A runs in its own
+    // task: a panic there must not eat the rest of the measurement.
     let provider = TcpProvider {
         addr: args.addr,
         scope_id: None,
         pairing_file: pairing.clone(),
         label: "eiliash".to_string(),
     };
-    let mut a_ok = false;
-    match timeout(STEP_TIMEOUT, LockdownClient::connect(&provider)).await {
-        Ok(Ok(mut lc)) => {
-            println!("[diag A] idevice connect: ok");
-            match timeout(STEP_TIMEOUT, lc.start_session(&pairing)).await {
-                Ok(Ok(_)) => {
-                    println!("[diag A] idevice start_session: ok");
-                    a_ok = true;
+    let pairing_a = pairing.clone();
+    let a_ok = match tokio::spawn(async move {
+        let mut ok = false;
+        match timeout(STEP_TIMEOUT, LockdownClient::connect(&provider)).await {
+            Ok(Ok(mut lc)) => {
+                println!("[diag A] idevice connect: ok");
+                match timeout(STEP_TIMEOUT, lc.start_session(&pairing_a)).await {
+                    Ok(Ok(_)) => {
+                        println!("[diag A] idevice start_session: ok");
+                        ok = true;
+                    }
+                    Ok(Err(e)) => println!("[diag A] idevice start_session: FAILED: {e:?}"),
+                    Err(_) => println!("[diag A] idevice start_session: TIMED OUT"),
                 }
-                Ok(Err(e)) => println!("[diag A] idevice start_session: FAILED: {e:?}"),
-                Err(_) => println!("[diag A] idevice start_session: TIMED OUT"),
             }
+            Ok(Err(e)) => println!("[diag A] idevice connect: FAILED: {e:?}"),
+            Err(_) => println!("[diag A] idevice connect: TIMED OUT"),
         }
-        Ok(Err(e)) => println!("[diag A] idevice connect: FAILED: {e:?}"),
-        Err(_) => println!("[diag A] idevice connect: TIMED OUT"),
-    }
+        ok
+    })
+    .await
+    {
+        Ok(ok) => ok,
+        Err(e) => {
+            println!("[diag A] idevice path PANICKED: {e:?} (idevice unwraps its config build — a key/cert mismatch inside the pairing file lands here; see the phase 0 verdict)");
+            false
+        }
+    };
     let a_str = if a_ok { "ok" } else { "FAILED" };
+
+    // The pad probe runs before phase B so that no diag connection is
+    // being held open while it runs (single-threaded servers included).
+    let pad = pad_probe(args).await;
+    println!("[pad] verdict: {pad} (independent of the plaintext/TLS verdicts)");
 
     println!("-- diag phase B: hand-written plaintext segment (single combined writes, per-read log) --");
     let conn = match manual_segment(args, &pairing, true).await {
         Ok(c) => c,
         Err(d) => {
             println!("DIAG: plaintext segment DIED at [{}]: {}", d.stage, d.detail);
-            println!("DIAG SUMMARY: idevice-path={a_str}, plaintext=DIED at [{}]", d.stage);
+            println!("DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, padwrite={pad}, plaintext=DIED at [{}]", d.stage);
             return if d.stage == "connect" { 3 } else { 4 };
         }
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c on fresh connections) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io) --");
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
         match r {
@@ -514,8 +1257,30 @@ pub async fn run(args: &Args) -> i32 {
             }
         }
     }
+    // tls-e: blocking io (TLS-DESK §5.4), baseline config, counted.
+    {
+        let addr = args.addr;
+        let pairing_e = pairing.clone();
+        let (r, events, hs_sent, hs_recv) =
+            match tokio::task::spawn_blocking(move || blocking_attempt(addr, &pairing_e)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-e] blocking io, baseline config: {msg}"),
+            Err(e) => println!("[tls-e] blocking io, baseline config: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-e io] {ev}");
+        }
+        println!("[tls-e io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        if hs_recv == 0 && r.is_err() {
+            println!("[tls-e io] reading: EOF with 0 bytes received in the handshake — same position as the async attempts, or the plaintext totals above say otherwise");
+        }
+        results.push(format!("tls-e={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
     println!(
-        "DIAG SUMMARY: idevice-path={a_str}, plaintext=ok, {}",
+        "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
         results.join(", ")
     );
     if baseline_ok {
