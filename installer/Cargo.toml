@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"
@@ -21,6 +21,8 @@ idevice = { version = "0.1.68", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["full"] }
 plist = "1"
+# probe --log only (v0.1.4): fd-level output tee (pipe/dup2) in main.rs.
+libc = "0.2"
 # probe --diag only (STARTSESSION-DESK §6): idevice's tracing output, and a
 # hand-rolled TLS upgrade for the A/B switches. The default probe path does
 # not touch these; idevice still does all of its protocol work.

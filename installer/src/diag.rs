@@ -1,5 +1,13 @@
 //! `probe --diag`: measurement mode specified by STARTSESSION-DESK §6,
-//! extended by TLS-DESK §5 (round 2, v0.1.3).
+//! extended by TLS-DESK §5 (round 2, v0.1.3; round 3, v0.1.4).
+//!
+//! Round 3 adds a TLS flight walker over the bytes each attempt's
+//! counting stream captured: the server flight is dissected (record /
+//! handshake layout, ServerHello parameters, the CertificateRequest's
+//! signature_algorithms and acceptable-CA size) and the final record is
+//! decoded — when the peer kills the handshake right after the client
+//! flight, that record is where the reason lives (a fatal alert, or a
+//! bare tail to hex-dump). See TLS-DESK §6 (2026-12-06 verdict).
 //!
 //! The default `probe` path is untouched. Diag runs:
 //!   0. a pairing self-check (TLS-DESK §3): the PEM block labels of
@@ -522,11 +530,28 @@ use rustls::pki_types::pem::PemObject;
 // answering the ClientHello; a full server flight received = the peer
 // closed later, at the client-certificate stage.
 
+/// Cap on captured received bytes per attempt (v0.1.4 flight walker).
+/// A lockdownd server flight is ~1.2 KB; the cap only guards against a
+/// peer that streams forever.
+const RECV_CAPTURE_CAP: usize = 1 << 16;
+
 #[derive(Default)]
 struct IoLog {
     events: Vec<String>,
     sent: usize,
     received: usize,
+    /// First RECV_CAPTURE_CAP received bytes, for the flight walker.
+    recv: Vec<u8>,
+    recv_dropped: usize,
+}
+
+impl IoLog {
+    fn capture(&mut self, bytes: &[u8]) {
+        let room = RECV_CAPTURE_CAP.saturating_sub(self.recv.len());
+        let take = room.min(bytes.len());
+        self.recv.extend_from_slice(&bytes[..take]);
+        self.recv_dropped += bytes.len() - take;
+    }
 }
 
 struct CountingStream {
@@ -567,10 +592,15 @@ impl AsyncRead for CountingStream {
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 let n = buf.filled().len() - before;
-                if n == 0 {
-                    self.record(format!("read 0 = EOF at +{ms} ms"), 0, 0);
-                } else {
-                    self.record(format!("read {n} at +{ms} ms"), 0, n);
+                {
+                    let mut log = self.log.lock().unwrap();
+                    log.received += n;
+                    if n == 0 {
+                        log.events.push(format!("read 0 = EOF at +{ms} ms"));
+                    } else {
+                        log.capture(&buf.filled()[before..]);
+                        log.events.push(format!("read {n} at +{ms} ms"));
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -601,6 +631,602 @@ impl AsyncWrite for CountingStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS flight walker (v0.1.4, round 3): dissects the received bytes one
+// attempt's counting stream captured. Prints the record and handshake
+// layout of the server flight, the ServerHello's negotiated version
+// and cipher, the CertificateRequest's signature_algorithms and the
+// size of its acceptable-CA list — and, the point of the exercise, the
+// final record: when the peer kills the handshake right after the
+// client-certificate flight, the reason (if the peer sends one) is a
+// fatal alert there; otherwise the tail is hex-dumped as-is. Pure byte
+// walking, no I/O; unit tests at the bottom of the module.
+
+fn tls_record_type_name(t: u8) -> String {
+    match t {
+        20 => "change_cipher_spec".to_string(),
+        21 => "alert".to_string(),
+        22 => "handshake".to_string(),
+        23 => "application_data".to_string(),
+        other => format!("unknown({other})"),
+    }
+}
+
+fn hs_type_name(t: u8) -> String {
+    match t {
+        0 => "HelloRequest".to_string(),
+        1 => "ClientHello".to_string(),
+        2 => "ServerHello".to_string(),
+        4 => "NewSessionTicket".to_string(),
+        8 => "EncryptedExtensions".to_string(),
+        11 => "Certificate".to_string(),
+        12 => "ServerKeyExchange".to_string(),
+        13 => "CertificateRequest".to_string(),
+        14 => "ServerHelloDone".to_string(),
+        15 => "CertificateVerify".to_string(),
+        16 => "ClientKeyExchange".to_string(),
+        20 => "Finished".to_string(),
+        other => format!("handshake({other})"),
+    }
+}
+
+fn cipher_name(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0x1301 => "TLS_AES_128_GCM_SHA256",
+        0x1302 => "TLS_AES_256_GCM_SHA384",
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
+        0xc02b => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        0xc02c => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        0xc02f => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        0xc030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        0xcca8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        0xcca9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        0xccaa => "TLS_PSK_WITH_CHACHA20_POLY1305_SHA256",
+        0xc013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+        0xc014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+        0xc009 => "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+        0xc00a => "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+        0x009c => "TLS_RSA_WITH_AES_128_GCM_SHA256",
+        0x009d => "TLS_RSA_WITH_AES_256_GCM_SHA384",
+        0x002f => "TLS_RSA_WITH_AES_128_CBC_SHA",
+        0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+        _ => return None,
+    })
+}
+
+/// TLS 1.3-style SignatureScheme code -> name (also used for the
+/// signature_algorithms extension inside a 1.3 CertificateRequest).
+fn sig_scheme_name(code: u16) -> String {
+    let name = match code {
+        0x0201 => "rsa_pkcs1_sha1",
+        0x0202 => "dsa_sha1",
+        0x0203 => "ecdsa_sha1",
+        0x0301 => "rsa_pkcs1_sha224",
+        0x0302 => "dsa_sha224",
+        0x0303 => "ecdsa_sha224",
+        0x0401 => "rsa_pkcs1_sha256",
+        0x0402 => "dsa_sha256",
+        0x0403 => "ecdsa_secp256r1_sha256",
+        0x0501 => "rsa_pkcs1_sha384",
+        0x0502 => "dsa_sha384",
+        0x0503 => "ecdsa_secp384r1_sha384",
+        0x0601 => "rsa_pkcs1_sha512",
+        0x0602 => "dsa_sha512",
+        0x0603 => "ecdsa_secp521r1_sha512",
+        0x0804 => "rsa_pss_rsae_sha256",
+        0x0805 => "rsa_pss_rsae_sha384",
+        0x0806 => "rsa_pss_rsae_sha512",
+        0x0807 => "ed25519",
+        0x0808 => "ed448",
+        0x0809 => "rsa_pss_pss_sha256",
+        0x080a => "rsa_pss_pss_sha384",
+        0x080b => "rsa_pss_pss_sha512",
+        _ => return format!("0x{code:04x}"),
+    };
+    format!("{name} (0x{code:04x})")
+}
+
+fn hash_alg_name(b: u8) -> String {
+    match b {
+        0 => "none".to_string(),
+        1 => "md5".to_string(),
+        2 => "sha1".to_string(),
+        3 => "sha224".to_string(),
+        4 => "sha256".to_string(),
+        5 => "sha384".to_string(),
+        6 => "sha512".to_string(),
+        8 => "intrinsic".to_string(),
+        other => format!("hash({other})"),
+    }
+}
+
+fn sig_alg_name(b: u8) -> String {
+    match b {
+        0 => "anonymous".to_string(),
+        1 => "rsa".to_string(),
+        2 => "dsa".to_string(),
+        3 => "ecdsa".to_string(),
+        other => format!("sig({other})"),
+    }
+}
+
+fn cert_type_name(b: u8) -> String {
+    match b {
+        1 => "rsa_sign".to_string(),
+        2 => "dss_sign".to_string(),
+        3 => "rsa_fixed_dh".to_string(),
+        4 => "dss_fixed_dh".to_string(),
+        64 => "ecdsa_sign".to_string(),
+        65 => "rsa_fixed_ecdh".to_string(),
+        66 => "ecdsa_fixed_ecdh".to_string(),
+        other => format!("cert_type({other})"),
+    }
+}
+
+fn alert_name(code: u8) -> &'static str {
+    match code {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        21 => "decryption_failed",
+        22 => "record_overflow",
+        30 => "decompression_failure",
+        40 => "handshake_failure",
+        41 => "no_certificate",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        60 => "export_restriction",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        90 => "user_canceled",
+        100 => "no_renegotiation",
+        110 => "unsupported_extension",
+        111 => "certificate_unobtainable",
+        112 => "unrecognized_name",
+        113 => "bad_certificate_status_response",
+        114 => "bad_certificate_hash_value",
+        115 => "unknown_psk_identity",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => "unknown alert code",
+    }
+}
+
+fn alert_hint(code: u8) -> Option<&'static str> {
+    Some(match code {
+        42 => "the peer rejected the client certificate itself",
+        43 => "the peer does not support the client certificate's type",
+        46 => "the peer could not process the client certificate",
+        48 => "the peer does not trust the CA that issued the client certificate",
+        51 => "the peer could not verify our Finished (transcript / key mismatch)",
+        50 => "the peer could not decode a message in our flight",
+        47 => "a field in our flight was malformed or out of range",
+        40 => "generic handshake failure (no common parameters, or an unspecified rejection)",
+        116 => "the peer requires a client certificate and accepted none",
+        _ => return None,
+    })
+}
+
+struct TlsRecord {
+    ty: u8,
+    off: usize, // payload offset into the capture
+    len: usize, // payload length
+}
+
+/// Split a capture into complete TLS records. The bool is true when
+/// trailing bytes do not form a complete record (partial header, or a
+/// record whose body never fully arrived).
+fn walk_records(bytes: &[u8]) -> (Vec<TlsRecord>, bool) {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + 5 <= bytes.len() {
+        let len = u16::from_be_bytes([bytes[p + 3], bytes[p + 4]]) as usize;
+        if p + 5 + len > bytes.len() {
+            return (out, true);
+        }
+        out.push(TlsRecord {
+            ty: bytes[p],
+            off: p + 5,
+            len,
+        });
+        p += 5 + len;
+    }
+    (out, p != bytes.len())
+}
+
+fn u16be(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+
+/// Parse a ServerHello body; returns (line, negotiated_tls13).
+fn parse_server_hello(body: &[u8]) -> (String, bool) {
+    if body.len() < 2 + 32 + 1 + 2 + 1 {
+        return ("ServerHello: too short to parse".to_string(), false);
+    }
+    let legacy = u16be(body, 0).unwrap_or(0);
+    let mut p = 2 + 32;
+    let sid_len = body[p] as usize;
+    p += 1 + sid_len;
+    let cipher = match u16be(body, p) {
+        Some(c) => c,
+        None => return ("ServerHello: truncated at the cipher field".to_string(), false),
+    };
+    p += 2 + 1; // cipher + compression
+    let mut tls13 = false;
+    if let Some(total) = u16be(body, p) {
+        let end = (p + 2 + total as usize).min(body.len());
+        let mut q = p + 2;
+        while q + 4 <= end {
+            let et = u16be(body, q).unwrap_or(0);
+            let el = u16be(body, q + 2).unwrap_or(0) as usize;
+            if et == 0x002b {
+                if let Some(sv) = u16be(body, q + 4) {
+                    if sv == 0x0304 {
+                        tls13 = true;
+                    }
+                }
+            }
+            q += 4 + el;
+        }
+    }
+    let negotiated = if tls13 {
+        "TLS 1.3"
+    } else {
+        match legacy {
+            0x0303 => "TLS 1.2",
+            0x0302 => "TLS 1.1",
+            0x0301 => "TLS 1.0",
+            _ => "unknown version",
+        }
+    };
+    (
+        format!(
+            "ServerHello: negotiated {negotiated} (legacy version 0x{legacy:04x}), cipher 0x{cipher:04x} {}",
+            cipher_name(cipher).unwrap_or("(name not in the walker's table)")
+        ),
+        tls13,
+    )
+}
+
+/// Parse a CertificateRequest body into lines. TLS 1.2 shape unless
+/// the ServerHello negotiated 1.3 (different framing + the signature
+/// list moves into an extension).
+fn parse_cert_request(body: &[u8], tls13: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if tls13 {
+        // request_context (1-byte length + bytes), then extensions.
+        if body.is_empty() {
+            return vec!["CertificateRequest: empty body".to_string()];
+        }
+        let ctx_len = body[0] as usize;
+        let mut p = 1 + ctx_len;
+        let total = match u16be(body, p) {
+            Some(t) => t as usize,
+            None => return vec!["CertificateRequest (1.3): truncated before extensions".to_string()],
+        };
+        p += 2;
+        let end = (p + total).min(body.len());
+        let mut q = p;
+        let mut sig_seen = false;
+        let mut ca_count = 0usize;
+        let mut ca_bytes = 0usize;
+        while q + 4 <= end {
+            let et = u16be(body, q).unwrap_or(0);
+            let el = u16be(body, q + 2).unwrap_or(0) as usize;
+            let ev = &body[q + 4..(q + 4 + el).min(end)];
+            if et == 0x000d {
+                if let Some(n) = u16be(ev, 0) {
+                    let list = &ev[2..(2 + n as usize).min(ev.len())];
+                    let schemes: Vec<String> = list
+                        .chunks_exact(2)
+                        .map(|c| sig_scheme_name(u16::from_be_bytes([c[0], c[1]])))
+                        .collect();
+                    lines.push(format!(
+                        "CertificateRequest: signature_algorithms ({}): {}",
+                        schemes.len(),
+                        schemes.join(", ")
+                    ));
+                    sig_seen = true;
+                }
+            } else if et == 0x002f {
+                // certificate_authorities: a vector of length-prefixed DNs.
+                let mut r = 0usize;
+                if let Some(n) = u16be(ev, 0) {
+                    let list = &ev[2..(2 + n as usize).min(ev.len())];
+                    while r + 2 <= list.len() {
+                        let dl = u16be(list, r).unwrap_or(0) as usize;
+                        ca_count += 1;
+                        ca_bytes += dl;
+                        r += 2 + dl;
+                    }
+                }
+            }
+            q += 4 + el;
+        }
+        if !sig_seen {
+            lines.push("CertificateRequest: no signature_algorithms extension".to_string());
+        }
+        lines.push(format!(
+            "CertificateRequest: acceptable CAs: {ca_count} DN(s), {ca_bytes} bytes of DN data"
+        ));
+        return lines;
+    }
+    // TLS 1.2: certificate_types, signature_algorithms, certificate_authorities.
+    if body.is_empty() {
+        return vec!["CertificateRequest: empty body".to_string()];
+    }
+    let ntypes = body[0] as usize;
+    let types_end = (1 + ntypes).min(body.len());
+    let types: Vec<String> = body[1..types_end].iter().map(|b| cert_type_name(*b)).collect();
+    lines.push(format!(
+        "CertificateRequest: certificate types ({}): {}",
+        types.len(),
+        types.join(", ")
+    ));
+    let mut p = types_end;
+    let sa_len = match u16be(body, p) {
+        Some(n) => n as usize,
+        None => {
+            lines.push("CertificateRequest: truncated before signature_algorithms".to_string());
+            return lines;
+        }
+    };
+    p += 2;
+    let sa = &body[p..(p + sa_len).min(body.len())];
+    // Each entry is a (hash, signature) pair in the TLS 1.2 framing,
+    // but modern stacks put TLS 1.3 SignatureScheme codes in the same
+    // field; when the u16 is a known scheme code, its name is the
+    // accurate reading (0x0807 as a pair would decode to nonsense).
+    let known_scheme = |code: u16| !sig_scheme_name(code).starts_with("0x");
+    let pairs: Vec<String> = sa
+        .chunks_exact(2)
+        .map(|c| {
+            let code = u16::from_be_bytes([c[0], c[1]]);
+            if known_scheme(code) {
+                sig_scheme_name(code)
+            } else {
+                format!(
+                    "0x{:02x}{:02x} ({}+{})",
+                    c[0],
+                    c[1],
+                    hash_alg_name(c[0]),
+                    sig_alg_name(c[1])
+                )
+            }
+        })
+        .collect();
+    lines.push(format!(
+        "CertificateRequest: signature_algorithms ({}): {}",
+        pairs.len(),
+        pairs.join(", ")
+    ));
+    p += sa_len;
+    let ca_total = match u16be(body, p) {
+        Some(n) => n as usize,
+        None => {
+            lines.push("CertificateRequest: no certificate_authorities list".to_string());
+            return lines;
+        }
+    };
+    p += 2;
+    let ca = &body[p..(p + ca_total).min(body.len())];
+    let mut count = 0usize;
+    let mut r = 0usize;
+    while r + 2 <= ca.len() {
+        let dl = u16be(ca, r).unwrap_or(0) as usize;
+        count += 1;
+        r += 2 + dl;
+    }
+    lines.push(format!(
+        "CertificateRequest: acceptable CAs: {count} DN(s), {ca_total} bytes total"
+    ));
+    lines
+}
+
+/// Dissect one attempt's captured received bytes. Returns printable
+/// lines (the caller adds the "[tag flight]" prefix).
+fn analyze_flight(bytes: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if bytes.is_empty() {
+        lines.push("flight: no received bytes captured".to_string());
+        return lines;
+    }
+    let (records, partial) = walk_records(bytes);
+    let kinds: Vec<String> = records
+        .iter()
+        .map(|r| format!("{}({})", tls_record_type_name(r.ty), r.len))
+        .collect();
+    lines.push(format!(
+        "flight: {} captured bytes, {} complete record(s) [{}]{}",
+        bytes.len(),
+        records.len(),
+        kinds.join(", "),
+        if partial { ", plus a trailing partial record" } else { "" }
+    ));
+    if records.is_empty() {
+        let tail = &bytes[bytes.len().saturating_sub(32)..];
+        lines.push(format!("flight: no complete record; tail hex: {}", hex(tail)));
+        return lines;
+    }
+    // Handshake messages may span records; concatenate the handshake
+    // payloads in order and walk messages over the joined stream.
+    let mut hs = Vec::new();
+    for r in &records {
+        if r.ty == 22 {
+            hs.extend_from_slice(&bytes[r.off..r.off + r.len]);
+        }
+    }
+    let mut msgs: Vec<(u8, &[u8])> = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= hs.len() {
+        let mlen = ((hs[p + 1] as usize) << 16) | ((hs[p + 2] as usize) << 8) | hs[p + 3] as usize;
+        if p + 4 + mlen > hs.len() {
+            break;
+        }
+        msgs.push((hs[p], &hs[p + 4..p + 4 + mlen]));
+        p += 4 + mlen;
+    }
+    if !msgs.is_empty() {
+        let names: Vec<String> = msgs.iter().map(|(t, _)| hs_type_name(*t)).collect();
+        lines.push(format!("handshake messages: {}", names.join(", ")));
+    }
+    let mut tls13 = false;
+    for (t, body) in &msgs {
+        if *t == 2 {
+            let (line, is13) = parse_server_hello(body);
+            tls13 = is13;
+            lines.push(line);
+        }
+    }
+    for (t, body) in &msgs {
+        if *t == 13 {
+            lines.extend(parse_cert_request(body, tls13));
+        }
+    }
+    // The final record is where a rejection lands.
+    let last = &records[records.len() - 1];
+    let payload = &bytes[last.off..last.off + last.len];
+    if last.ty == 21 && last.len == 2 {
+        let (level, code) = (payload[0], payload[1]);
+        let level_name = match level {
+            1 => "warning",
+            2 => "fatal",
+            _ => "unknown level",
+        };
+        let mut line = format!(
+            "final record: ALERT level {level} ({level_name}), code {code} ({})",
+            alert_name(code)
+        );
+        if let Some(hint) = alert_hint(code) {
+            line.push_str(" — ");
+            line.push_str(hint);
+        }
+        lines.push(line);
+    } else {
+        let tail = &bytes[bytes.len().saturating_sub(32)..];
+        lines.push(format!(
+            "final record: {} (not an alert), length {}; capture tail hex: {}",
+            tls_record_type_name(last.ty),
+            last.len,
+            hex(tail)
+        ));
+    }
+    lines
+}
+
+fn print_flight_analysis(tag: &str, bytes: &[u8], dropped: usize) {
+    for line in analyze_flight(bytes) {
+        println!("[{tag} flight] {line}");
+    }
+    if dropped > 0 {
+        println!(
+            "[{tag} flight] note: capture hit its cap; {dropped} received byte(s) beyond the first {} were counted but not kept",
+            bytes.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    fn rec(ty: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![ty, 0x03, 0x03];
+        v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn hs_msg(ty: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![ty];
+        let n = body.len();
+        v.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn server_hello_body() -> Vec<u8> {
+        let mut b = vec![0x03, 0x03];
+        b.extend_from_slice(&[7u8; 32]); // random
+        b.push(0); // session id: empty
+        b.extend_from_slice(&0xc02fu16.to_be_bytes()); // ECDHE_RSA AES_128_GCM
+        b.push(0); // compression: null
+        b
+    }
+
+    fn cert_request_body() -> Vec<u8> {
+        let mut b = vec![1, 1]; // one cert type: rsa_sign
+        let sigalgs: [u8; 4] = [0x04, 0x01, 0x05, 0x01]; // sha256+rsa, sha384+rsa
+        b.extend_from_slice(&(sigalgs.len() as u16).to_be_bytes());
+        b.extend_from_slice(&sigalgs);
+        let dn: [u8; 5] = [0x30, 0x03, 0x31, 0x01, 0x00];
+        let mut cas = Vec::new();
+        cas.extend_from_slice(&(dn.len() as u16).to_be_bytes());
+        cas.extend_from_slice(&dn);
+        b.extend_from_slice(&(cas.len() as u16).to_be_bytes());
+        b.extend_from_slice(&cas);
+        b
+    }
+
+    #[test]
+    fn full_flight_with_alert() {
+        let mut flight = Vec::new();
+        flight.extend_from_slice(&hs_msg(2, &server_hello_body()));
+        flight.extend_from_slice(&hs_msg(11, &[0, 0, 3, 1, 2, 3])); // Certificate (shape only)
+        flight.extend_from_slice(&hs_msg(13, &cert_request_body()));
+        flight.extend_from_slice(&hs_msg(14, &[])); // ServerHelloDone
+        let mut bytes = rec(22, &flight);
+        bytes.extend_from_slice(&rec(21, &[2, 42])); // fatal, bad_certificate
+        let text = analyze_flight(&bytes).join("\n");
+        assert!(text.contains("handshake messages: ServerHello, Certificate, CertificateRequest, ServerHelloDone"), "{text}");
+        assert!(text.contains("negotiated TLS 1.2"), "{text}");
+        assert!(text.contains("0xc02f TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"), "{text}");
+        assert!(text.contains("rsa_pkcs1_sha256 (0x0401)"), "{text}");
+        assert!(text.contains("rsa_pkcs1_sha384 (0x0501)"), "{text}");
+        assert!(text.contains("acceptable CAs: 1 DN(s), 7 bytes total"), "{text}");
+        assert!(text.contains("ALERT level 2 (fatal), code 42 (bad_certificate)"), "{text}");
+    }
+
+    #[test]
+    fn bare_tail_is_hex_dumped() {
+        // The 2026-12-06 field shape family: a server flight, then a
+        // short non-alert tail before EOF (7 bytes: one more record).
+        let mut bytes = rec(22, &hs_msg(2, &server_hello_body()));
+        bytes.extend_from_slice(&rec(20, &[1])); // change_cipher_spec
+        let text = analyze_flight(&bytes).join("\n");
+        assert!(text.contains("final record: change_cipher_spec (not an alert)"), "{text}");
+        assert!(text.contains("capture tail hex:"), "{text}");
+    }
+
+    #[test]
+    fn empty_and_partial() {
+        assert_eq!(analyze_flight(&[]).len(), 1);
+        let text = analyze_flight(&[22, 3, 3, 0, 100, 1, 2]).join("\n");
+        assert!(text.contains("no complete record"), "{text}");
+        let text = analyze_flight(&[22, 3]).join("\n");
+        assert!(text.contains("no complete record"), "{text}");
+    }
+
+    #[test]
+    fn warning_alert_and_unknown_code() {
+        let bytes = rec(21, &[1, 90]);
+        let text = analyze_flight(&bytes).join("\n");
+        assert!(text.contains("ALERT level 1 (warning), code 90 (user_canceled)"), "{text}");
+        let bytes = rec(21, &[2, 200]);
+        let text = analyze_flight(&bytes).join("\n");
+        assert!(text.contains("code 200 (unknown alert code)"), "{text}");
     }
 }
 
@@ -653,6 +1279,10 @@ async fn tls_attempt(
         Err(_) => Err(format!("TIMED OUT after {} s", STEP_TIMEOUT.as_secs())),
     };
     print_io_log(v.tag, &log);
+    {
+        let log = log.lock().unwrap();
+        print_flight_analysis(v.tag, &log.recv, log.recv_dropped);
+    }
     r
 }
 
@@ -999,11 +1629,24 @@ struct CountIo {
     sent: usize,
     received: usize,
     events: Vec<String>,
+    /// Captured received bytes for the flight walker (same cap and
+    /// semantics as IoLog::capture). Cleared together with the counters
+    /// when the plaintext segment ends, so it holds handshake bytes
+    /// only.
+    recv: Vec<u8>,
+    recv_dropped: usize,
 }
 
 impl CountIo {
     fn ms(&self) -> u128 {
         self.t0.elapsed().as_millis()
+    }
+
+    fn capture(&mut self, bytes: &[u8]) {
+        let room = RECV_CAPTURE_CAP.saturating_sub(self.recv.len());
+        let take = room.min(bytes.len());
+        self.recv.extend_from_slice(&bytes[..take]);
+        self.recv_dropped += bytes.len() - take;
     }
 }
 
@@ -1016,6 +1659,7 @@ impl io::Read for CountIo {
             }
             Ok(n) => {
                 self.received += n;
+                self.capture(&buf[..n]);
                 self.events.push(format!("read {n} at +{} ms", self.ms()));
                 Ok(n)
             }
@@ -1070,9 +1714,9 @@ fn std_recv_dict(io: &mut CountIo) -> Result<Dictionary, String> {
     }
 }
 
-fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<String, String>, Vec<String>, usize, usize) {
+fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize) {
     let mut events: Vec<String> = Vec::new();
-    let fail = |events: Vec<String>, msg: String| (Err(msg), events, 0, 0);
+    let fail = |events: Vec<String>, msg: String| (Err(msg), events, 0, 0, Vec::new(), 0);
     let sock = match StdTcpStream::connect_timeout(&(addr, PORT).into(), CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => return fail(events, format!("connect: {e:?}")),
@@ -1085,6 +1729,8 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
         sent: 0,
         received: 0,
         events: Vec::new(),
+        recv: Vec::new(),
+        recv_dropped: 0,
     };
     macro_rules! step {
         ($e:expr) => {
@@ -1092,7 +1738,7 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
                 Ok(v) => v,
                 Err(m) => {
                     let (s, r) = (io.sent, io.received);
-                    return (Err(m), io.events, s, r);
+                    return (Err(m), io.events, s, r, Vec::new(), 0);
                 }
             }
         };
@@ -1117,7 +1763,7 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
     let resp = step!(std_recv_dict(&mut io));
     if !matches!(resp.get("EnableSessionSSL"), Some(Value::Boolean(true))) {
         let (sn, rc) = (io.sent, io.received);
-        return (Err(format!("StartSession response: EnableSessionSSL = {:?}", resp.get("EnableSessionSSL"))), io.events, sn, rc);
+        return (Err(format!("StartSession response: EnableSessionSSL = {:?}", resp.get("EnableSessionSSL"))), io.events, sn, rc, Vec::new(), 0);
     }
     events.append(&mut io.events);
     let plain_sent = io.sent;
@@ -1125,17 +1771,19 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
     // Reset counters so the printed io log covers the handshake only.
     io.sent = 0;
     io.received = 0;
+    io.recv.clear();
+    io.recv_dropped = 0;
     let config = match build_config(pairing, &VARIANTS[0]) {
         Ok(c) => Arc::new(c),
-        Err(e) => return (Err(format!("config: {e}")), events, plain_sent, plain_recv),
+        Err(e) => return (Err(format!("config: {e}")), events, plain_sent, plain_recv, Vec::new(), 0),
     };
     let server_name = match rustls::pki_types::ServerName::try_from("Device") {
         Ok(n) => n,
-        Err(e) => return (Err(format!("server name: {e:?}")), events, plain_sent, plain_recv),
+        Err(e) => return (Err(format!("server name: {e:?}")), events, plain_sent, plain_recv, Vec::new(), 0),
     };
     let mut conn = match rustls::ClientConnection::new(config, server_name) {
         Ok(c) => c,
-        Err(e) => return (Err(format!("client connection: {e:?}")), events, plain_sent, plain_recv),
+        Err(e) => return (Err(format!("client connection: {e:?}")), events, plain_sent, plain_recv, Vec::new(), 0),
     };
     let hs = loop {
         match conn.complete_io(&mut io) {
@@ -1152,14 +1800,14 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
         }
     };
     events.append(&mut io.events);
-    (hs, events, io.sent, io.received)
+    (hs, events, io.sent, io.received, io.recv, io.recv_dropped)
 }
 
 // ---------------------------------------------------------------------------
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 2 (STARTSESSION-DESK §6 + TLS-DESK §5) ==");
+    println!("== eiliash probe --diag: measurement mode round 3 (STARTSESSION-DESK §6 + TLS-DESK §5/§6) ==");
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -1261,10 +1909,10 @@ pub async fn run(args: &Args) -> i32 {
     {
         let addr = args.addr;
         let pairing_e = pairing.clone();
-        let (r, events, hs_sent, hs_recv) =
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped) =
             match tokio::task::spawn_blocking(move || blocking_attempt(addr, &pairing_e)).await {
                 Ok(v) => v,
-                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0),
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0),
             };
         match &r {
             Ok(msg) => println!("[tls-e] blocking io, baseline config: {msg}"),
@@ -1274,6 +1922,7 @@ pub async fn run(args: &Args) -> i32 {
             println!("[tls-e io] {ev}");
         }
         println!("[tls-e io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-e", &hs_bytes, hs_dropped);
         if hs_recv == 0 && r.is_err() {
             println!("[tls-e io] reading: EOF with 0 bytes received in the handshake — same position as the async attempts, or the plaintext totals above say otherwise");
         }

@@ -9,7 +9,12 @@
 //! Each rung prints its own line and has its own exit code, so a field run
 //! says exactly which rung it died on. Protocol work is idevice's; this
 //! file is only the shell: arguments, timeouts, reporting.
+//!
+//! `--log <file>` (v0.1.4) tees all output (stdout + stderr) to a file at
+//! fd level, so a field run can be handed over as one file; `--diag`
+//! without `--log` defaults to ~/eiliash-diag.log.
 
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,9 +30,22 @@ const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
+const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--service <name>] [--diag] [--log <file>]";
+
 fn usage() -> ! {
-    eprintln!("usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--service <name>] [--diag]");
+    eprintln!("{USAGE}");
     std::process::exit(64);
+}
+
+fn print_help() -> ! {
+    println!("{USAGE}");
+    println!();
+    println!("  --diag        measurement mode (see diag.rs); also writes the full");
+    println!("                output to a log file (default ~/eiliash-diag.log)");
+    println!("  --log <file>  also write all output (stdout + stderr, byte-identical");
+    println!("                to the terminal) to <file>, for handing a run over");
+    println!("  --help        this text");
+    std::process::exit(0);
 }
 
 pub(crate) struct Args {
@@ -35,6 +53,10 @@ pub(crate) struct Args {
     addr: IpAddr,
     service: String,
     diag: bool,
+    // Recorded for completeness; the tee itself is installed from the
+    // raw-argv scan (scan_log_setting) before parse_args runs.
+    #[allow(dead_code)]
+    log: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
@@ -46,6 +68,7 @@ fn parse_args() -> Args {
     let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
     let mut service = DEFAULT_SERVICE.to_string();
     let mut diag = false;
+    let mut log: Option<PathBuf> = None;
     let mut i = 2;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -67,6 +90,11 @@ fn parse_args() -> Args {
             "--diag" => {
                 diag = true;
             }
+            "--log" => {
+                i += 1;
+                log = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            "--help" | "-h" => print_help(),
             _ => usage(),
         }
         i += 1;
@@ -76,10 +104,184 @@ fn parse_args() -> Args {
         addr,
         service,
         diag,
+        log,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Log tee (v0.1.4): fd-level tee of stdout and stderr into a log file.
+// Each stream gets a pipe + a drain thread; fd 1/2 are dup2'ed onto the
+// pipe write ends, and the drain copies every chunk to the original fd
+// (the terminal) and to the shared log file. The capture is therefore
+// byte-identical to what the terminal sees — diag lines (stdout), the
+// tracing subscriber and panic messages (stderr) included — and no
+// output content is added or changed. The decision (which file, or off)
+// is scanned from raw argv before parse_args runs, so even a usage
+// error lands in the log; parse_args stays the authority on validity.
+
+mod tee {
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    pub struct Tee {
+        pub path: PathBuf,
+        // (stream fd, saved dup of its original target) per stream.
+        saved: Vec<(i32, i32)>,
+        drains: Vec<JoinHandle<()>>,
+    }
+
+    fn write_all_fd(fd: i32, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            let n = unsafe { libc::write(fd, chunk.as_ptr() as *const libc::c_void, chunk.len()) };
+            if n <= 0 {
+                return;
+            }
+            chunk = &chunk[n as usize..];
+        }
+    }
+
+    pub fn install(path: &Path) -> Option<Tee> {
+        let file = match File::create(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[log] cannot open {} for writing: {e} (continuing without a log file)", path.display());
+                return None;
+            }
+        };
+        let shared = Arc::new(Mutex::new(file));
+        let mut saved: Vec<(i32, i32)> = Vec::new();
+        let mut drains: Vec<JoinHandle<()>> = Vec::new();
+        for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            let keep = unsafe { libc::dup(fd) };
+            let peer = unsafe { libc::dup(fd) };
+            let mut pipefd = [0i32; 2];
+            let ok = keep >= 0
+                && peer >= 0
+                && unsafe { libc::pipe(pipefd.as_mut_ptr()) } == 0
+                && unsafe { libc::dup2(pipefd[1], fd) } >= 0;
+            if !ok {
+                // Roll back any stream already redirected, then give up.
+                for (sfd, skeep) in saved.drain(..) {
+                    unsafe {
+                        libc::dup2(skeep, sfd);
+                        libc::close(skeep);
+                    }
+                }
+                for d in drains.drain(..) {
+                    let _ = d.join();
+                }
+                eprintln!("[log] tee setup failed (continuing without a log file)");
+                return None;
+            }
+            unsafe {
+                libc::close(pipefd[1]);
+            }
+            let rd = pipefd[0];
+            let shared2 = shared.clone();
+            drains.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = unsafe { libc::read(rd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    let chunk = &buf[..n as usize];
+                    write_all_fd(peer, chunk);
+                    if let Ok(mut f) = shared2.lock() {
+                        let _ = f.write_all(chunk);
+                        let _ = f.flush();
+                    }
+                }
+                unsafe {
+                    libc::close(rd);
+                    libc::close(peer);
+                }
+            }));
+            saved.push((fd, keep));
+        }
+        Some(Tee {
+            path: path.to_path_buf(),
+            saved,
+            drains,
+        })
+    }
+
+    impl Tee {
+        /// Restore fd 1/2 to their original targets (which closes the pipe
+        /// write ends, so the drains see EOF after the buffered tail) and
+        /// join the drain threads. Call after the final output is flushed.
+        pub fn finish(self) {
+            for (fd, keep) in &self.saved {
+                unsafe {
+                    libc::dup2(*keep, *fd);
+                    libc::close(*keep);
+                }
+            }
+            for d in self.drains {
+                let _ = d.join();
+            }
+        }
+    }
+}
+
+fn default_log_path() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(h) if !h.is_empty() => PathBuf::from(h).join("eiliash-diag.log"),
+        _ => PathBuf::from("eiliash-diag.log"),
+    }
+}
+
+/// Decide the log file from raw argv: an explicit --log wins; --diag
+/// without --log defaults to ~/eiliash-diag.log; otherwise no log file.
+fn scan_log_setting(argv: &[String]) -> Option<PathBuf> {
+    let mut log: Option<PathBuf> = None;
+    let mut diag = false;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--log" => {
+                if let Some(v) = argv.get(i + 1) {
+                    log = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--diag" => diag = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if log.is_some() {
+        log
+    } else if diag {
+        Some(default_log_path())
+    } else {
+        None
     }
 }
 
 async fn run() -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print_help();
+    }
+    let tee = scan_log_setting(&argv).and_then(|p| tee::install(&p));
+    let code = run_inner().await;
+    if let Some(t) = tee {
+        println!(
+            "[log] full output of this run (stdout + stderr) also written to {}",
+            t.path.display()
+        );
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        t.finish();
+    }
+    code
+}
+
+async fn run_inner() -> i32 {
     let args = parse_args();
     if args.diag {
         return diag::run(&args).await;
