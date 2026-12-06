@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.3`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,379,148 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.3/eiliash
-- SHA-256：`48b13e58f7562f83dba0d78dce2f56f06d6e5df622b61e19f9f367d9b128ee4b`
+- 版本：`v0.1.4`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,430,188 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.4/eiliash
+- SHA-256：`d48b24213652306330bc7bcc7b42f8c286a4bf10d9e6ba9646957cd6e5432f9b`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,7 +50,7 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起；v0.1.3 二輪）
+## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
 diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
@@ -65,6 +65,16 @@ TLS 量測：全部嘗試走位元組計數流（握手死時 received=0 ＝ 裝
 resumption 關）／tls-e 阻塞 io（std socket＋同步 rustls、基線
 config）。結束碼 6 ＝ 明文段全過但 TLS 基線形握手失敗（看
 DIAG SUMMARY 行分開關生死）。
+
+三輪（v0.1.4）加兩件：(1) 每個 TLS 嘗試的收到的位元組會被捕獲
+並走讀——印伺服器 flight 的 record／handshake 訊息清單、
+ServerHello 的版本與 cipher、CertificateRequest 的
+signature_algorithms 清單與可接受 CA 的 DN 筆數／總位元組，
+以及最後一個 record 的解碼（fatal alert 的代碼與名稱，或尾段
+原始 hex）。(2) 日誌導出：`--diag` 執行時全部輸出（stdout＋
+stderr，與畫面逐字一致）同步寫入 `~/eiliash-diag.log`，跑完
+把該檔從「檔案」App 傳出即可，不用再拍照；`--log <路徑>` 可
+改寫入位置，一般 probe 也可用。
 
 ## 結束碼
 
