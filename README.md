@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.6`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,481,612 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.6/eiliash
-- SHA-256：`da0b20532e804ee9f0b446d1e94849f6850bb0bca7f6086c408c0f3dbea342c9`
+- 版本：`v0.1.7`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,497,868 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.7/eiliash
+- SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,7 +50,7 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪）
+## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪；v0.1.7 六輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
 diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
@@ -60,13 +60,13 @@ diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋�
 另有 2.3 KB 墊包寫入探針（獨立連線、獨立判讀）。明文全過才跑
 TLS 量測：全部嘗試走位元組計數流（握手死時 received=0 ＝ 裝置
 沒回半個字就關線；received 約 1–2 KB ＝ 裝置證書環節才棄連），
-形狀共八種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
+形狀共九種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
 去 SNI／tls-d 極簡 hello（1.2、兩支 GCM suite、kx 只留 P-256、
 resumption 關）／tls-e 阻塞 io（std socket＋同步 rustls、基線
 config）／tls-f 延遲 flight（手驅阻塞 io、flight 備妥後人為
 等 2000 ms 才送出、附分段計時）／tls-g 單寫 flight（手驅
 阻塞 io、整份 flight 先組進記憶體再單筆寫出、附送出
-flight 的 record 走讀與全量 hex）。結束碼 6 ＝ 明文段全過
+flight 的 record 走讀與全量 hex）／tls-h 單寫 flight＋CV 強制 SHA256（手驅阻塞 io、與 tls-g 同形、只把 CertificateVerify 簽名算法強制為 RSA_PKCS1_SHA256）。結束碼 6 ＝ 明文段全過
 但 TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
 
 三輪（v0.1.4）加兩件：(1) 每個 TLS 嘗試的收到的位元組會被捕獲
@@ -97,7 +97,17 @@ rustls、把整份客戶端 flight 先組進記憶體再單筆寫出
 （明文段證明的形狀），並把送出的 flight 位元組全量留
 底（record 走讀＋hex）——判「裝置嫌的是 flight 被切成
 五筆小寫入」這一格；同形死則切法排除、留底位元組轉
-作本體對照材料。
+作本體對照材料。真機判讀：tls-g 同形死、切法排除
+（詳 TLS-DESK）。
+
+六輪（v0.1.7）只加 tls-h 一形（TLS-DESK §8）：與
+tls-g 完全同形（手驅、單寫、留底），唯一變量是
+CertificateVerify 的簽名算法——以包裝 key provider
+把 rustls 的選擇強制為 RSA_PKCS1_SHA256（裝置
+CertificateRequest 清單首位的 PKCS1 方案；此前各輪
+rustls 按自家偏好選的是 SHA512）。判準：過＝簽名
+算法格成立；同形死＝內容嫌疑轉下一格（證書編碼
+本體）。
 
 ## 結束碼
 
