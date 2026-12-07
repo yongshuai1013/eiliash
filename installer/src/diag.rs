@@ -1846,19 +1846,71 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
 }
 
 // ---------------------------------------------------------------------------
-// tls-f (TLS-DESK §7): hand-driven blocking-io attempt with stage
-// timing (item A) and an artificial delay inserted between the server
-// flight and the client flight (item B). Same plaintext prologue and
-// baseline config as tls-e, but the rustls connection is driven by
-// hand (write_tls / read_tls / process_new_packets) so the
-// flight-construction window can be stamped — and, for the delay run,
-// held shut — where v0.1.4 measured 413-420 ms of silence. Returns
-// tls-e's tuple plus timing lines.
+// tls-f / tls-g (TLS-DESK §7/§8): hand-driven blocking-io attempts.
+// Same plaintext prologue and baseline config as tls-e, but the
+// rustls connection is driven by hand (write_tls / read_tls /
+// process_new_packets) so the flight-construction window can be
+// stamped — and, for tls-f, held shut for an artificial delay; for
+// tls-g the flight is rendered into memory first and pushed onto
+// the wire in a single write, with the rendered bytes captured for
+// the sent-flight dump. Returns tls-e's tuple plus timing lines.
+
+/// One wants_write drain. With `coalesce`, the pending bytes are
+/// rendered into memory first, then pushed through `io` starting
+/// with a single write (the plaintext segment's proven shape); the
+/// rendered bytes are also appended to `capture` when given.
+fn flush_writes(
+    conn: &mut rustls::ClientConnection,
+    io: &mut CountIo,
+    capture: Option<&mut Vec<u8>>,
+    stage: &str,
+) -> Result<(), String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut buf)
+            .map_err(|e| format!("write_tls ({stage}, render): {e:?}"))?;
+    }
+    if let Some(c) = capture {
+        c.extend_from_slice(&buf);
+    }
+    let mut off = 0;
+    while off < buf.len() {
+        match io.write(&buf[off..]) {
+            Ok(0) => return Err(format!("write ({stage}): 0 bytes written")),
+            Ok(n) => off += n,
+            Err(e) => return Err(format!("write ({stage}): {e:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Record-level one-liner for a captured sent flight.
+fn sent_flight_line(bytes: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut off = 0;
+    while off + 5 <= bytes.len() {
+        let t = bytes[off];
+        let len = u16::from_be_bytes([bytes[off + 3], bytes[off + 4]]) as usize;
+        parts.push(format!("{}({})", tls_record_type_name(t), len));
+        off += 5 + len;
+    }
+    if off != bytes.len() {
+        parts.push(format!("trailing {} byte(s) unparsed", bytes.len() - off));
+    }
+    format!(
+        "flight: {} bytes, {} record(s) [{}]",
+        bytes.len(),
+        parts.len(),
+        parts.join(", ")
+    )
+}
 
 fn manual_attempt(
     addr: std::net::IpAddr,
     pairing: &PairingFile,
     delay_ms: u64,
+    coalesce: bool,
+    tag: &'static str,
 ) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize, Vec<String>) {
     let mut events: Vec<String> = Vec::new();
     let mut timing: Vec<String> = Vec::new();
@@ -1939,9 +1991,13 @@ fn manual_attempt(
     let mut t_first_write: Option<Instant> = None;
     let mut t_flight_out: Option<Instant> = None;
     let hs: Result<String, String> = (|| {
-        // Stage 1: ClientHello out.
-        while conn.wants_write() {
-            conn.write_tls(&mut io).map_err(|e| format!("write_tls (hello): {e:?}"))?;
+        // Stage 1: ClientHello out (single write when coalescing).
+        if coalesce {
+            flush_writes(&mut conn, &mut io, None, "hello")?;
+        } else {
+            while conn.wants_write() {
+                conn.write_tls(&mut io).map_err(|e| format!("write_tls (hello): {e:?}"))?;
+            }
         }
         t_hello_out = Some(Instant::now());
         // Stage 2: read + process until rustls queues the client
@@ -2014,25 +2070,40 @@ fn manual_attempt(
             }
             let _ = io.inner.set_read_timeout(Some(IO_TIMEOUT));
             timing.push(format!(
-                "[tls-f timing] delay window {delay_ms} ms: {}",
+                "[{tag} timing] delay window {delay_ms} ms: {}",
                 note.unwrap_or_else(|| "peer quiet for the whole window".to_string())
             ));
         }
-        // Stage 3: the client flight goes on the wire.
-        let mut first = true;
-        while conn.wants_write() {
-            conn.write_tls(&mut io).map_err(|e| format!("write_tls (flight): {e:?}"))?;
-            if first {
-                t_first_write = Some(Instant::now());
-                first = false;
+        // Stage 3: the client flight goes on the wire. When
+        // coalescing it is rendered into memory first and pushed in
+        // one write; the rendered bytes are dumped into the timing
+        // lines for the sent-flight record walk + hex.
+        if coalesce {
+            let mut cap: Vec<u8> = Vec::new();
+            flush_writes(&mut conn, &mut io, Some(&mut cap), "flight")?;
+            t_first_write = Some(Instant::now());
+            timing.push(format!("[{tag} sent] {}", sent_flight_line(&cap)));
+            timing.push(format!("[{tag} sent] hex: {}", hex(&cap)));
+        } else {
+            let mut first = true;
+            while conn.wants_write() {
+                conn.write_tls(&mut io).map_err(|e| format!("write_tls (flight): {e:?}"))?;
+                if first {
+                    t_first_write = Some(Instant::now());
+                    first = false;
+                }
             }
         }
         t_flight_out = Some(Instant::now());
         // Stage 4: server CCS + Finished — or the device's refusal.
         while conn.is_handshaking() {
             if conn.wants_write() {
-                conn.write_tls(&mut io)
-                    .map_err(|e| format!("write_tls (finish): {e:?}"))?;
+                if coalesce {
+                    flush_writes(&mut conn, &mut io, None, "finish")?;
+                } else {
+                    conn.write_tls(&mut io)
+                        .map_err(|e| format!("write_tls (finish): {e:?}"))?;
+                }
                 continue;
             }
             let n = conn.read_tls(&mut io).map_err(|e| format!("read_tls (finish): {e:?}"))?;
@@ -2045,7 +2116,7 @@ fn manual_attempt(
                 .map_err(|e| format!("process_new_packets (finish): {e:?}"))?;
         }
         Ok(format!(
-            "handshake OK (manual io, flight delay {delay_ms} ms), negotiated version {:?}, cipher {:?}",
+            "handshake OK (manual io, delay {delay_ms} ms, coalesce {coalesce}), negotiated version {:?}, cipher {:?}",
             conn.protocol_version(),
             conn.negotiated_cipher_suite()
         ))
@@ -2059,7 +2130,7 @@ fn manual_attempt(
         _ => "-".to_string(),
     };
     timing.push(format!(
-        "[tls-f timing] hello_out=+{} ms, server_flight_read=+{} ms, flight_queued=+{} ms (flight prep {} ms), first_flight_byte=+{} ms, flight_out=+{} ms",
+        "[{tag} timing] hello_out=+{} ms, server_flight_read=+{} ms, flight_queued=+{} ms (flight prep {} ms), first_flight_byte=+{} ms, flight_out=+{} ms",
         ms(t_hello_out), ms(t_last_read), ms(t_queued), prep, ms(t_first_write), ms(t_flight_out)
     ));
     events.append(&mut io.events);
@@ -2070,7 +2141,7 @@ fn manual_attempt(
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 4 (TLS-DESK §7) ==");
+    println!("== eiliash probe --diag: measurement mode round 5 (TLS-DESK §8) ==");
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -2144,7 +2215,7 @@ pub async fn run(args: &Args) -> i32 {
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight) --");
     println!("[bench] {}", rsa_sign_bench(&pairing));
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
@@ -2198,7 +2269,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_f = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000)).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000, false, "tls-f")).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };
@@ -2215,6 +2286,30 @@ pub async fn run(args: &Args) -> i32 {
         println!("[tls-f io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
         print_flight_analysis("tls-f", &hs_bytes, hs_dropped);
         results.push(format!("tls-f={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
+    // tls-g: hand-driven blocking io, baseline config, client flight
+    // rendered into memory and sent in a single write (TLS-DESK §8).
+    {
+        let addr = args.addr;
+        let pairing_g = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_g, 0, true, "tls-g")).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-g] manual io, flight in one write: {msg}"),
+            Err(e) => println!("[tls-g] manual io, flight in one write: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-g io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-g io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-g", &hs_bytes, hs_dropped);
+        results.push(format!("tls-g={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     println!(
         "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
