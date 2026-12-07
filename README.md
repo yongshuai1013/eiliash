@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.5`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,462,540 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.5/eiliash
-- SHA-256：`2d6cafd918bb8b4542bd46d39e40bdd73f0140baffbb251211125897497e92de`
+- 版本：`v0.1.6`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,481,612 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.6/eiliash
+- SHA-256：`da0b20532e804ee9f0b446d1e94849f6850bb0bca7f6086c408c0f3dbea342c9`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,7 +50,7 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪）
+## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
 diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
@@ -60,12 +60,14 @@ diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋�
 另有 2.3 KB 墊包寫入探針（獨立連線、獨立判讀）。明文全過才跑
 TLS 量測：全部嘗試走位元組計數流（握手死時 received=0 ＝ 裝置
 沒回半個字就關線；received 約 1–2 KB ＝ 裝置證書環節才棄連），
-形狀共七種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
+形狀共八種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
 去 SNI／tls-d 極簡 hello（1.2、兩支 GCM suite、kx 只留 P-256、
 resumption 關）／tls-e 阻塞 io（std socket＋同步 rustls、基線
 config）／tls-f 延遲 flight（手驅阻塞 io、flight 備妥後人為
-等 2000 ms 才送出、附分段計時）。結束碼 6 ＝ 明文段全過但
-TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
+等 2000 ms 才送出、附分段計時）／tls-g 單寫 flight（手驅
+阻塞 io、整份 flight 先組進記憶體再單筆寫出、附送出
+flight 的 record 走讀與全量 hex）。結束碼 6 ＝ 明文段全過
+但 TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
 
 三輪（v0.1.4）加兩件：(1) 每個 TLS 嘗試的收到的位元組會被捕獲
 並走讀——印伺服器 flight 的 record／handshake 訊息清單、
@@ -86,7 +88,16 @@ process_new_packets）逐步握手，印 `[tls-f timing]` 分段
 計時（ClientHello 送出／伺服器 flight 收完／客戶端 flight
 備妥／flight 送出），並在 flight 備妥後人為等 2000 ms
 才送出、期間輪詢對端是否先開口或先關線——判裝置是按
-計時關門、還是看 flight 內容關門。
+計時關門、還是看 flight 內容關門。真機判讀：裝置耐心
+約 60 秒、計時說判死（詳 TLS-DESK），prep 415 ms 裡
+RSA 簽名約佔 295 ms。
+
+五輪（v0.1.6）只加 tls-g 一形（TLS-DESK §8）：手驅
+rustls、把整份客戶端 flight 先組進記憶體再單筆寫出
+（明文段證明的形狀），並把送出的 flight 位元組全量留
+底（record 走讀＋hex）——判「裝置嫌的是 flight 被切成
+五筆小寫入」這一格；同形死則切法排除、留底位元組轉
+作本體對照材料。
 
 ## 結束碼
 
