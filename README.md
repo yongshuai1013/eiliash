@@ -21,9 +21,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.4`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,430,188 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.4/eiliash
-- SHA-256：`d48b24213652306330bc7bcc7b42f8c286a4bf10d9e6ba9646957cd6e5432f9b`
+- 版本：`v0.1.5`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,462,540 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.5/eiliash
+- SHA-256：`2d6cafd918bb8b4542bd46d39e40bdd73f0140baffbb251211125897497e92de`
 
 ## 手動跑法（指令可直接貼）
 
@@ -50,7 +50,7 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪）
+## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
 diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
@@ -60,11 +60,12 @@ diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋�
 另有 2.3 KB 墊包寫入探針（獨立連線、獨立判讀）。明文全過才跑
 TLS 量測：全部嘗試走位元組計數流（握手死時 received=0 ＝ 裝置
 沒回半個字就關線；received 約 1–2 KB ＝ 裝置證書環節才棄連），
-形狀共六種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
+形狀共七種——tls-0 基線／tls-a 1.2-only／tls-b 附根鏈／tls-c
 去 SNI／tls-d 極簡 hello（1.2、兩支 GCM suite、kx 只留 P-256、
 resumption 關）／tls-e 阻塞 io（std socket＋同步 rustls、基線
-config）。結束碼 6 ＝ 明文段全過但 TLS 基線形握手失敗（看
-DIAG SUMMARY 行分開關生死）。
+config）／tls-f 延遲 flight（手驅阻塞 io、flight 備妥後人為
+等 2000 ms 才送出、附分段計時）。結束碼 6 ＝ 明文段全過但
+TLS 基線形握手失敗（看 DIAG SUMMARY 行分開關生死）。
 
 三輪（v0.1.4）加兩件：(1) 每個 TLS 嘗試的收到的位元組會被捕獲
 並走讀——印伺服器 flight 的 record／handshake 訊息清單、
@@ -75,6 +76,17 @@ signature_algorithms 清單與可接受 CA 的 DN 筆數／總位元組，
 stderr，與畫面逐字一致）同步寫入 `~/eiliash-diag.log`，跑完
 把該檔從「檔案」App 傳出即可，不用再拍照；`--log <路徑>` 可
 改寫入位置，一般 probe 也可用。
+
+四輪（v0.1.5）加兩件（TLS-DESK §7）：(1) RSA 簽名計時台
+`[bench]`：phase C 開頭以配對檔的 host 私鑰實簽三次
+RSA_PKCS1_SHA256 並印每次耗時——把 v0.1.4 量到的
+413–420 ms flight 準備時間裡「簽名佔多少」獨立標價。
+(2) tls-f 延遲對照形：手驅 rustls（write_tls／read_tls／
+process_new_packets）逐步握手，印 `[tls-f timing]` 分段
+計時（ClientHello 送出／伺服器 flight 收完／客戶端 flight
+備妥／flight 送出），並在 flight 備妥後人為等 2000 ms
+才送出、期間輪詢對端是否先開口或先關線——判裝置是按
+計時關門、還是看 flight 內容關門。
 
 ## 結束碼
 
