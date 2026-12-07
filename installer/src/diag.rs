@@ -521,6 +521,48 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
     Ok(config)
 }
 
+// ---------------------------------------------------------------------------
+// v0.1.5 (TLS-DESK §7, item A): pure RSA sign bench. The 413-420 ms
+// server-flight -> client-flight gap measured by v0.1.4 sits inside
+// rustls's flight construction; its one expensive primitive is the
+// CertificateVerify RSA signature. Price that operation in isolation:
+// same pairing key, same scheme rustls picks first from the device's
+// CertificateRequest list (rsa_pkcs1_sha256, seen in the v0.1.4 log).
+
+fn rsa_sign_bench(pairing: &PairingFile) -> String {
+    let key = match rustls::pki_types::PrivateKeyDer::from_pem_slice(&pairing.host_private_key) {
+        Ok(k) => k,
+        Err(e) => return format!("FAILED: host private key: {e:?}"),
+    };
+    let signing = match rustls::crypto::ring::sign::any_supported_type(&key) {
+        Ok(s) => s,
+        Err(e) => return format!("FAILED: signing key: {e:?}"),
+    };
+    let scheme = rustls::SignatureScheme::RSA_PKCS1_SHA256;
+    let msg = [0xA5u8; 48];
+    let mut runs: Vec<f64> = Vec::new();
+    for _ in 0..3 {
+        let signer = match signing.choose_scheme(&[scheme]) {
+            Some(s) => s,
+            None => return "FAILED: no signer for RSA_PKCS1_SHA256".to_string(),
+        };
+        let t = Instant::now();
+        match signer.sign(&msg) {
+            Ok(sig) => {
+                if sig.len() != 256 {
+                    return format!("FAILED: unexpected signature length {}", sig.len());
+                }
+                runs.push(t.elapsed().as_micros() as f64 / 1000.0);
+            }
+            Err(e) => return format!("FAILED: sign: {e:?}"),
+        }
+    }
+    format!(
+        "RSA_PKCS1_SHA256 sign with the pairing host key, 3 runs: {:.2} ms, {:.2} ms, {:.2} ms",
+        runs[0], runs[1], runs[2]
+    )
+}
+
 use rustls::pki_types::pem::PemObject;
 
 // ---------------------------------------------------------------------------
@@ -1804,10 +1846,231 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
 }
 
 // ---------------------------------------------------------------------------
+// tls-f (TLS-DESK §7): hand-driven blocking-io attempt with stage
+// timing (item A) and an artificial delay inserted between the server
+// flight and the client flight (item B). Same plaintext prologue and
+// baseline config as tls-e, but the rustls connection is driven by
+// hand (write_tls / read_tls / process_new_packets) so the
+// flight-construction window can be stamped — and, for the delay run,
+// held shut — where v0.1.4 measured 413-420 ms of silence. Returns
+// tls-e's tuple plus timing lines.
+
+fn manual_attempt(
+    addr: std::net::IpAddr,
+    pairing: &PairingFile,
+    delay_ms: u64,
+) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize, Vec<String>) {
+    let mut events: Vec<String> = Vec::new();
+    let mut timing: Vec<String> = Vec::new();
+    let fail = |events: Vec<String>, timing: Vec<String>, msg: String| {
+        (Err(msg), events, 0, 0, Vec::new(), 0, timing)
+    };
+    let sock = match StdTcpStream::connect_timeout(&(addr, PORT).into(), CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => return fail(events, timing, format!("connect: {e:?}")),
+    };
+    let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
+    let mut io = CountIo {
+        inner: sock,
+        t0: Instant::now(),
+        sent: 0,
+        received: 0,
+        events: Vec::new(),
+        recv: Vec::new(),
+        recv_dropped: 0,
+    };
+    macro_rules! step {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(m) => {
+                    let (s, r) = (io.sent, io.received);
+                    return (Err(m), io.events, s, r, Vec::new(), 0, timing);
+                }
+            }
+        };
+    }
+    let mut q = Dictionary::new();
+    q.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    q.insert("Request".to_string(), Value::String("QueryType".to_string()));
+    step!(std_send_frame(&mut io, &q));
+    step!(std_recv_dict(&mut io));
+    let mut g = Dictionary::new();
+    g.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    g.insert("Request".to_string(), Value::String("GetValue".to_string()));
+    g.insert("Key".to_string(), Value::String("ProductVersion".to_string()));
+    step!(std_send_frame(&mut io, &g));
+    step!(std_recv_dict(&mut io));
+    let mut s = Dictionary::new();
+    s.insert("Label".to_string(), Value::String("eiliash".to_string()));
+    s.insert("Request".to_string(), Value::String("StartSession".to_string()));
+    s.insert("HostID".to_string(), Value::String(pairing.host_id.clone()));
+    s.insert("SystemBUID".to_string(), Value::String(pairing.system_buid.clone()));
+    step!(std_send_frame(&mut io, &s));
+    let resp = step!(std_recv_dict(&mut io));
+    if !matches!(resp.get("EnableSessionSSL"), Some(Value::Boolean(true))) {
+        let (sn, rc) = (io.sent, io.received);
+        return (Err(format!("StartSession response: EnableSessionSSL = {:?}", resp.get("EnableSessionSSL"))), io.events, sn, rc, Vec::new(), 0, timing);
+    }
+    events.append(&mut io.events);
+    let plain_sent = io.sent;
+    let plain_recv = io.received;
+    io.sent = 0;
+    io.received = 0;
+    io.recv.clear();
+    io.recv_dropped = 0;
+    let config = match build_config(pairing, &VARIANTS[0]) {
+        Ok(c) => Arc::new(c),
+        Err(e) => return (Err(format!("config: {e}")), events, plain_sent, plain_recv, Vec::new(), 0, timing),
+    };
+    let server_name = match rustls::pki_types::ServerName::try_from("Device") {
+        Ok(n) => n,
+        Err(e) => return (Err(format!("server name: {e:?}")), events, plain_sent, plain_recv, Vec::new(), 0, timing),
+    };
+    let mut conn = match rustls::ClientConnection::new(config, server_name) {
+        Ok(c) => c,
+        Err(e) => return (Err(format!("client connection: {e:?}")), events, plain_sent, plain_recv, Vec::new(), 0, timing),
+    };
+    let t_hs = Instant::now();
+    let mut t_hello_out: Option<Instant> = None;
+    let mut t_last_read: Option<Instant> = None;
+    let mut t_queued: Option<Instant> = None;
+    let mut t_first_write: Option<Instant> = None;
+    let mut t_flight_out: Option<Instant> = None;
+    let hs: Result<String, String> = (|| {
+        // Stage 1: ClientHello out.
+        while conn.wants_write() {
+            conn.write_tls(&mut io).map_err(|e| format!("write_tls (hello): {e:?}"))?;
+        }
+        t_hello_out = Some(Instant::now());
+        // Stage 2: read + process until rustls queues the client
+        // flight. The process_new_packets call that flips wants_write
+        // is the one that constructs the flight — CertificateVerify
+        // signature included — so last_read -> queued prices the
+        // flight preparation on its own.
+        loop {
+            let n = conn.read_tls(&mut io).map_err(|e| format!("read_tls: {e:?}"))?;
+            if n == 0 {
+                return Err("EOF before the client flight was queued".to_string());
+            }
+            t_last_read = Some(Instant::now());
+            conn.process_new_packets()
+                .map_err(|e| format!("process_new_packets: {e:?}"))?;
+            if conn.wants_write() {
+                t_queued = Some(Instant::now());
+                break;
+            }
+        }
+        // Delay window (item B): the flight is queued inside rustls
+        // but not yet on the wire. Poll the socket; if the device
+        // speaks first or closes, that is the observation this form
+        // exists for. Record it, then still attempt the flight below
+        // so the write behaviour is on record too.
+        if delay_ms > 0 {
+            let _ = io.inner.set_read_timeout(Some(Duration::from_millis(30)));
+            let wait_start = Instant::now();
+            let mut note: Option<String> = None;
+            while (wait_start.elapsed().as_millis() as u64) < delay_ms {
+                let mut b = [0u8; 1];
+                match io.inner.peek(&mut b) {
+                    Ok(0) => {
+                        note = Some(format!(
+                            "peer closed (EOF) {} ms into the wait",
+                            wait_start.elapsed().as_millis()
+                        ));
+                        break;
+                    }
+                    Ok(_) => {
+                        match conn.read_tls(&mut io) {
+                            Ok(n) => {
+                                let p = conn.process_new_packets();
+                                note = Some(format!(
+                                    "peer sent {n} byte(s) {} ms into the wait (read + process: {})",
+                                    wait_start.elapsed().as_millis(),
+                                    match p {
+                                        Ok(_) => "ok".to_string(),
+                                        Err(e) => format!("{e:?}"),
+                                    }
+                                ));
+                            }
+                            Err(e) => {
+                                note = Some(format!("read during wait failed: {e:?}"));
+                            }
+                        }
+                        break;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        note = Some(format!("peek during wait failed: {e:?}"));
+                        break;
+                    }
+                }
+            }
+            let _ = io.inner.set_read_timeout(Some(IO_TIMEOUT));
+            timing.push(format!(
+                "[tls-f timing] delay window {delay_ms} ms: {}",
+                note.unwrap_or_else(|| "peer quiet for the whole window".to_string())
+            ));
+        }
+        // Stage 3: the client flight goes on the wire.
+        let mut first = true;
+        while conn.wants_write() {
+            conn.write_tls(&mut io).map_err(|e| format!("write_tls (flight): {e:?}"))?;
+            if first {
+                t_first_write = Some(Instant::now());
+                first = false;
+            }
+        }
+        t_flight_out = Some(Instant::now());
+        // Stage 4: server CCS + Finished — or the device's refusal.
+        while conn.is_handshaking() {
+            if conn.wants_write() {
+                conn.write_tls(&mut io)
+                    .map_err(|e| format!("write_tls (finish): {e:?}"))?;
+                continue;
+            }
+            let n = conn.read_tls(&mut io).map_err(|e| format!("read_tls (finish): {e:?}"))?;
+            if n == 0 {
+                return Err(
+                    "EOF after the client flight (device closed without finishing)".to_string(),
+                );
+            }
+            conn.process_new_packets()
+                .map_err(|e| format!("process_new_packets (finish): {e:?}"))?;
+        }
+        Ok(format!(
+            "handshake OK (manual io, flight delay {delay_ms} ms), negotiated version {:?}, cipher {:?}",
+            conn.protocol_version(),
+            conn.negotiated_cipher_suite()
+        ))
+    })();
+    let ms = |o: Option<Instant>| -> String {
+        o.map(|t| format!("{}", t.duration_since(t_hs).as_millis()))
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let prep = match (t_last_read, t_queued) {
+        (Some(a), Some(b)) => format!("{}", b.duration_since(a).as_millis()),
+        _ => "-".to_string(),
+    };
+    timing.push(format!(
+        "[tls-f timing] hello_out=+{} ms, server_flight_read=+{} ms, flight_queued=+{} ms (flight prep {} ms), first_flight_byte=+{} ms, flight_out=+{} ms",
+        ms(t_hello_out), ms(t_last_read), ms(t_queued), prep, ms(t_first_write), ms(t_flight_out)
+    ));
+    events.append(&mut io.events);
+    (hs, events, io.sent, io.received, io.recv, io.recv_dropped, timing)
+}
+
+// ---------------------------------------------------------------------------
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 3 (STARTSESSION-DESK §6 + TLS-DESK §5/§6) ==");
+    println!("== eiliash probe --diag: measurement mode round 4 (TLS-DESK §7) ==");
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -1881,7 +2144,8 @@ pub async fn run(args: &Args) -> i32 {
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight) --");
+    println!("[bench] {}", rsa_sign_bench(&pairing));
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
         match r {
@@ -1927,6 +2191,30 @@ pub async fn run(args: &Args) -> i32 {
             println!("[tls-e io] reading: EOF with 0 bytes received in the handshake — same position as the async attempts, or the plaintext totals above say otherwise");
         }
         results.push(format!("tls-e={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
+    // tls-f: hand-driven blocking io, baseline config, client flight
+    // held back 2000 ms after the server flight (TLS-DESK §7).
+    {
+        let addr = args.addr;
+        let pairing_f = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-f] manual io, flight delayed 2000 ms: {msg}"),
+            Err(e) => println!("[tls-f] manual io, flight delayed 2000 ms: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-f io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-f io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-f", &hs_bytes, hs_dropped);
+        results.push(format!("tls-f={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     println!(
         "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
