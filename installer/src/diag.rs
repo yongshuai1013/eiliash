@@ -441,15 +441,88 @@ struct Variant {
     with_root: bool,
     no_sni: bool,
     minimal: bool,
+    cv_sha256: bool,
 }
 
 const VARIANTS: [Variant; 5] = [
-    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false },
-    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false },
-    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false },
-    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false },
-    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true },
+    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false },
+    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false },
+    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false },
+    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false },
+    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false },
 ];
+
+/// tls-h's variant (TLS-DESK §8): baseline in every field;
+/// build_config tells it apart solely by `cv_sha256`. Kept out of
+/// VARIANTS so the async A/B loop does not pick it up — tls-h runs
+/// only in the hand-driven section, as tls-g's twin.
+const VARIANT_TLS_H: Variant = Variant {
+    tag: "tls-h",
+    desc: "switch (h): CV signature forced to RSA_PKCS1_SHA256",
+    tls12_only: false,
+    with_root: false,
+    no_sni: false,
+    minimal: false,
+    cv_sha256: true,
+};
+
+// v0.1.7 (TLS-DESK §8): forcing the CertificateVerify scheme.
+// rustls picks the CV scheme by asking the client-auth signing
+// key to choose from the server's CertificateRequest list; the
+// ring RSA key's own preference put RSA_PKCS1_SHA512 first in
+// every round so far, while the device lists RSA_PKCS1_SHA256
+// first. The wrapper below narrows what the key is offered to
+// just SHA256 (falling back to the full list if SHA256 is not
+// offered), so the choice is forced and nothing else in the
+// handshake changes. The key-provider wrapper installs it
+// transparently for with_client_auth_cert.
+#[derive(Debug)]
+struct CvSha256Key(Arc<dyn rustls::sign::SigningKey>);
+
+impl rustls::sign::SigningKey for CvSha256Key {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        if offered.contains(&rustls::SignatureScheme::RSA_PKCS1_SHA256) {
+            self.0
+                .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+        } else {
+            self.0.choose_scheme(offered)
+        }
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.0.public_key()
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
+#[derive(Debug)]
+struct CvSha256KeyProvider;
+
+impl rustls::crypto::KeyProvider for CvSha256KeyProvider {
+    fn load_private_key(
+        &self,
+        key_der: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        let inner = rustls::crypto::ring::default_provider()
+            .key_provider
+            .load_private_key(key_der)?;
+        Ok(Arc::new(CvSha256Key(inner)))
+    }
+
+    fn fips(&self) -> bool {
+        rustls::crypto::ring::default_provider()
+            .key_provider
+            .fips()
+    }
+}
+
+static CV_SHA256_KEY_PROVIDER: CvSha256KeyProvider = CvSha256KeyProvider;
 
 fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -467,7 +540,16 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
     } else {
         vec![pairing.host_certificate.clone()]
     };
-    let builder = if v.minimal {
+    let builder = if v.cv_sha256 {
+        // v0.1.7 (TLS-DESK §8): the baseline provider with only
+        // its key provider swapped for the CV-SHA256-forcing one;
+        // protocol versions match the baseline builder (1.3 + 1.2).
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.key_provider = &CV_SHA256_KEY_PROVIDER;
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| format!("cv_sha256 provider versions: {e:?}"))?
+    } else if v.minimal {
         // TLS-DESK §5.3: trimmed provider — two cipher suites, one kx
         // group, signature-algorithm mapping cut to the RSA family —
         // and resumption disabled (no session-ticket / PSK extensions).
@@ -1846,7 +1928,7 @@ fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<St
 }
 
 // ---------------------------------------------------------------------------
-// tls-f / tls-g (TLS-DESK §7/§8): hand-driven blocking-io attempts.
+// tls-f / tls-g / tls-h (TLS-DESK §7/§8): hand-driven blocking-io attempts.
 // Same plaintext prologue and baseline config as tls-e, but the
 // rustls connection is driven by hand (write_tls / read_tls /
 // process_new_packets) so the flight-construction window can be
@@ -1911,6 +1993,7 @@ fn manual_attempt(
     delay_ms: u64,
     coalesce: bool,
     tag: &'static str,
+    variant: &Variant,
 ) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize, Vec<String>) {
     let mut events: Vec<String> = Vec::new();
     let mut timing: Vec<String> = Vec::new();
@@ -1972,7 +2055,7 @@ fn manual_attempt(
     io.received = 0;
     io.recv.clear();
     io.recv_dropped = 0;
-    let config = match build_config(pairing, &VARIANTS[0]) {
+    let config = match build_config(pairing, variant) {
         Ok(c) => Arc::new(c),
         Err(e) => return (Err(format!("config: {e}")), events, plain_sent, plain_recv, Vec::new(), 0, timing),
     };
@@ -2141,7 +2224,7 @@ fn manual_attempt(
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 5 (TLS-DESK §8) ==");
+    println!("== eiliash probe --diag: measurement mode round 6 (TLS-DESK §8) ==");
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -2215,7 +2298,7 @@ pub async fn run(args: &Args) -> i32 {
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight; h = single-write flight, CV forced to RSA_PKCS1_SHA256) --");
     println!("[bench] {}", rsa_sign_bench(&pairing));
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
@@ -2269,7 +2352,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_f = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000, false, "tls-f")).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000, false, "tls-f", &VARIANTS[0])).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };
@@ -2293,7 +2376,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_g = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_g, 0, true, "tls-g")).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_g, 0, true, "tls-g", &VARIANTS[0])).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };
@@ -2310,6 +2393,32 @@ pub async fn run(args: &Args) -> i32 {
         println!("[tls-g io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
         print_flight_analysis("tls-g", &hs_bytes, hs_dropped);
         results.push(format!("tls-g={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
+    // tls-h: hand-driven blocking io, tls-g's exact shape (flight
+    // in one write, sent bytes captured) with exactly one variable
+    // changed — the CertificateVerify signature is forced to
+    // RSA_PKCS1_SHA256 via VARIANT_TLS_H (TLS-DESK §8).
+    {
+        let addr = args.addr;
+        let pairing_h = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_h, 0, true, "tls-h", &VARIANT_TLS_H)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-h] manual io, CV forced to RSA_PKCS1_SHA256, flight in one write: {msg}"),
+            Err(e) => println!("[tls-h] manual io, CV forced to RSA_PKCS1_SHA256, flight in one write: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-h io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-h io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-h", &hs_bytes, hs_dropped);
+        results.push(format!("tls-h={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     println!(
         "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
