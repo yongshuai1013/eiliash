@@ -21,8 +21,8 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.7`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,497,868 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.7/eiliash
+- 版本：`v0.1.8`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,499,852 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.8/eiliash
 - SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
 
 ## 手動跑法（指令可直接貼）
@@ -50,7 +50,7 @@ chmod +x eiliash
 PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
 ```
 
-## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪；v0.1.7 六輪）
+## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪；v0.1.7 六輪；v0.1.8 七輪）
 
 `./eiliash probe --pairing ~/pairing.plist --diag`：預設 probe 不變，
 diag 先做配對自檢（TLS 實際選中的鑰與 host 證書的公鑰指紋比對、
@@ -108,6 +108,13 @@ CertificateRequest 清單首位的 PKCS1 方案；此前各輪
 rustls 按自家偏好選的是 SHA512）。判準：過＝簽名
 算法格成立；同形死＝內容嫌疑轉下一格（證書編碼
 本體）。
+
+七輪（v0.1.8）不加新形，只加 `--port <n>`（TLS-DESK §9）：
+diag 各連線的目標埠可改（預設 62078 不變；一般 probe
+不受影響、仍走 idevice 固定 62078），為的是讓 diag 能
+撥向架在其他埠的 mock（如 a-Shell 上的 62079）做跨殼
+判別。phase A（idevice 路）仍固定 62078、非預設埠時
+必敗、不列入判讀。
 
 ## 結束碼
 
