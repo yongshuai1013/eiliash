@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.1.12"
+version = "0.2.0"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"
@@ -23,9 +23,10 @@ tokio = { version = "1", features = ["full"] }
 plist = "1"
 # probe --log only (v0.1.4): fd-level output tee (pipe/dup2) in main.rs.
 libc = "0.2"
-# probe --diag only (STARTSESSION-DESK §6): idevice's tracing output, and a
-# hand-rolled TLS upgrade for the A/B switches. The default probe path does
-# not touch these; idevice still does all of its protocol work.
+# tracing-subscriber is probe --diag only (STARTSESSION-DESK §6: idevice's
+# tracing output). rustls carries the hand-rolled TLS upgrades: the diag
+# A/B switches and, since v0.2.0, the default probe path itself
+# (diag::prod_attempt, software AES-GCM provider).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 # `eiliash kat` only (v0.1.9): known-answer tests against the same ring

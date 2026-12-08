@@ -41,7 +41,7 @@
 //! "debug", ANSI off); diag's own lines go to stdout.
 
 use std::io;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::TcpStream as StdTcpStream;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -2043,14 +2043,14 @@ impl io::Write for CountIo {
     }
 }
 
-fn std_send_frame(io: &mut CountIo, dict: &Dictionary) -> Result<(), String> {
+fn std_send_frame(io: &mut impl io::Write, dict: &Dictionary) -> Result<(), String> {
     let body = xml_of(dict);
     let mut frame = (body.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&body);
     io.write_all(&frame).map_err(|e| format!("write: {e:?}"))
 }
 
-fn std_recv_dict(io: &mut CountIo) -> Result<Dictionary, String> {
+fn std_recv_dict(io: &mut impl io::Read) -> Result<Dictionary, String> {
     let mut hdr = [0u8; 4];
     io.read_exact(&mut hdr).map_err(|e| format!("read header: {e:?}"))?;
     let len = u32::from_be_bytes(hdr);
@@ -2447,6 +2447,175 @@ fn manual_attempt(
     ));
     events.append(&mut io.events);
     (hs, events, io.sent, io.received, io.recv, io.recv_dropped, timing)
+}
+
+// ---------------------------------------------------------------------------
+// v0.2.0: the production probe path (main.rs, no --diag). The exact
+// tls-j shape that passed against the real lockdownd (TLS-DESK §11):
+// manual_attempt's plaintext prologue, then its hand-driven staged
+// handshake (delay 0, flight coalesced into one write) with
+// VARIANT_TLS_J's config — the software-AES-GCM provider — and, the
+// one thing the measurement forms never did, a second StartSession
+// inside the finished TLS session. Returns the SessionID of that
+// in-TLS session; failures carry the plain probe's exit code for the
+// rung they died on (3 connect, 4 plaintext/TLS, 5 in-TLS session).
+// The [n/4] lines are printed here, as the stages complete.
+
+pub(crate) fn prod_attempt(
+    addr: std::net::IpAddr,
+    port: u16,
+    pairing: &PairingFile,
+) -> Result<String, i32> {
+    let sock = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("[2/4] connect {addr}:{port}: FAILED: {e:?}");
+            return Err(3);
+        }
+    };
+    println!("[2/4] connect {addr}:{port}: ok");
+    let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
+    let mut io = CountIo {
+        inner: sock,
+        t0: Instant::now(),
+        sent: 0,
+        received: 0,
+        events: Vec::new(),
+        recv: Vec::new(),
+        recv_dropped: 0,
+    };
+
+    // Plaintext prologue: manual_attempt's three packets, same shape.
+    let plain: Result<(), String> = (|| {
+        let mut q = Dictionary::new();
+        q.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        q.insert("Request".to_string(), Value::String("QueryType".to_string()));
+        std_send_frame(&mut io, &q)?;
+        std_recv_dict(&mut io)?;
+        let mut g = Dictionary::new();
+        g.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        g.insert("Request".to_string(), Value::String("GetValue".to_string()));
+        g.insert("Key".to_string(), Value::String("ProductVersion".to_string()));
+        std_send_frame(&mut io, &g)?;
+        std_recv_dict(&mut io)?;
+        let mut s = Dictionary::new();
+        s.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        s.insert("Request".to_string(), Value::String("StartSession".to_string()));
+        s.insert("HostID".to_string(), Value::String(pairing.host_id.clone()));
+        s.insert("SystemBUID".to_string(), Value::String(pairing.system_buid.clone()));
+        std_send_frame(&mut io, &s)?;
+        let resp = std_recv_dict(&mut io)?;
+        if !matches!(resp.get("EnableSessionSSL"), Some(Value::Boolean(true))) {
+            return Err(format!(
+                "StartSession response: EnableSessionSSL = {:?}",
+                resp.get("EnableSessionSSL")
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = plain {
+        println!("[3/4] StartSession (plaintext): FAILED: {e}");
+        return Err(4);
+    }
+
+    // TLS upgrade: tls-j's config and manual_attempt's staged drive
+    // (hello in one write, read until the client flight is queued,
+    // flight in one write, then read to the end of the handshake).
+    let config = match build_config(pairing, &VARIANT_TLS_J) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: config: {e}");
+            return Err(4);
+        }
+    };
+    let server_name = match rustls::pki_types::ServerName::try_from("Device") {
+        Ok(n) => n,
+        Err(e) => {
+            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: server name: {e:?}");
+            return Err(4);
+        }
+    };
+    let mut conn = match rustls::ClientConnection::new(config, server_name) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: client connection: {e:?}");
+            return Err(4);
+        }
+    };
+    let hs: Result<(), String> = (|| {
+        flush_writes(&mut conn, &mut io, None, "hello")?;
+        loop {
+            let n = conn.read_tls(&mut io).map_err(|e| format!("read_tls: {e:?}"))?;
+            if n == 0 {
+                return Err("EOF before the client flight was queued".to_string());
+            }
+            conn.process_new_packets()
+                .map_err(|e| format!("process_new_packets: {e:?}"))?;
+            if conn.wants_write() {
+                break;
+            }
+        }
+        flush_writes(&mut conn, &mut io, None, "flight")?;
+        while conn.is_handshaking() {
+            if conn.wants_write() {
+                flush_writes(&mut conn, &mut io, None, "finish")?;
+                continue;
+            }
+            let n = conn.read_tls(&mut io).map_err(|e| format!("read_tls (finish): {e:?}"))?;
+            if n == 0 {
+                return Err(
+                    "EOF after the client flight (device closed without finishing)".to_string(),
+                );
+            }
+            conn.process_new_packets()
+                .map_err(|e| format!("process_new_packets (finish): {e:?}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = hs {
+        println!("[3/4] TLS upgrade (software AES-GCM): FAILED: {e}");
+        return Err(4);
+    }
+    println!(
+        "[3/4] StartSession: ok; TLS upgrade (software AES-GCM): ok (negotiated version {:?}, cipher {:?})",
+        conn.protocol_version(),
+        conn.negotiated_cipher_suite()
+    );
+
+    // StartSession again, inside the TLS session; its SessionID is
+    // the production result.
+    let mut stream = rustls::Stream::new(&mut conn, &mut io);
+    let sess: Result<Dictionary, String> = (|| {
+        let mut s = Dictionary::new();
+        s.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        s.insert("Request".to_string(), Value::String("StartSession".to_string()));
+        s.insert("HostID".to_string(), Value::String(pairing.host_id.clone()));
+        s.insert("SystemBUID".to_string(), Value::String(pairing.system_buid.clone()));
+        std_send_frame(&mut stream, &s)?;
+        std_recv_dict(&mut stream)
+    })();
+    let resp = match sess {
+        Ok(r) => r,
+        Err(e) => {
+            println!("[4/4] StartSession (over TLS): FAILED: {e}");
+            return Err(5);
+        }
+    };
+    if let Some(e) = resp.get("Error") {
+        println!("[4/4] StartSession (over TLS): FAILED: device replied Error {e:?}");
+        return Err(5);
+    }
+    match resp.get("SessionID") {
+        Some(Value::String(id)) => {
+            println!("[4/4] StartSession (over TLS): SessionID = {id}");
+            Ok(id.clone())
+        }
+        other => {
+            println!("[4/4] StartSession (over TLS): FAILED: SessionID = {other:?}");
+            Err(5)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -4,11 +4,15 @@
 //! device itself, reached through LocalDevVPN's loopback (10.7.0.1):
 //!   1. read the classic pairing file
 //!   2. TCP connect to lockdownd (port 62078)
-//!   3. StartSession (upgrades the same connection to TLS)
-//!   4. StartService(com.apple.mobile.installation_proxy) -> its port
+//!   3. StartSession (plaintext), then upgrade the same connection to
+//!      TLS — since v0.2.0 with the software AES-GCM provider
+//!      (crate::swgcm via diag::prod_attempt, the tls-j shape proven
+//!      against the real lockdownd; ring's AES hardware path computes
+//!      garbage inside iSH, TLS-DESK §10/§11)
+//!   4. StartSession again inside the TLS session -> its SessionID
 //! Each rung prints its own line and has its own exit code, so a field run
-//! says exactly which rung it died on. Protocol work is idevice's; this
-//! file is only the shell: arguments, timeouts, reporting.
+//! says exactly which rung it died on. This file is only the shell:
+//! arguments, timeouts, reporting; the wire work is diag::prod_attempt.
 //!
 //! `--log <file>` (v0.1.4) tees all output (stdout + stderr) to a file at
 //! fd level, so a field run can be handed over as one file; `--diag`
@@ -17,12 +21,8 @@
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use idevice::IdeviceService;
 use idevice::pairing_file::PairingFile;
-use idevice::provider::TcpProvider;
-use idevice::services::lockdown::LockdownClient;
 
 mod diag;
 mod kat;
@@ -30,7 +30,6 @@ mod swgcm;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
-const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]";
 
@@ -46,8 +45,7 @@ fn print_help() -> ! {
     println!("                output to a log file (default ~/eiliash-diag.log)");
     println!("  --log <file>  also write all output (stdout + stderr, byte-identical");
     println!("                to the terminal) to <file>, for handing a run over");
-    println!("  --port <n>    diag-mode target port (default 62078); the plain");
-    println!("                probe always uses 62078 (idevice's provider)");
+    println!("  --port <n>    target port (default 62078)");
     println!("  --help        this text");
     println!();
     println!("eiliash kat     crypto known-answer self-test (no network, no pairing)");
@@ -58,6 +56,9 @@ pub(crate) struct Args {
     pairing: PathBuf,
     addr: IpAddr,
     port: u16,
+    // Accepted for CLI compatibility; the v0.2.0 production ladder
+    // ends at the in-TLS StartSession and does not consume it.
+    #[allow(dead_code)]
     service: String,
     diag: bool,
     // Recorded for completeness; the tee itself is installed from the
@@ -321,67 +322,25 @@ async fn run_inner() -> i32 {
         pairing.udid.clone().unwrap_or_else(|| "(none)".into()),
     );
 
-    let provider = TcpProvider {
-        addr: args.addr,
-        scope_id: None,
-        pairing_file: pairing.clone(),
-        label: "eiliash".to_string(),
-    };
-
-    // Rung 2: TCP connect to lockdownd.
-    let mut lockdown = match tokio::time::timeout(STEP_TIMEOUT, LockdownClient::connect(&provider)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            println!("[2/4] connect {}:62078: FAILED: {e} (LocalDevVPN connected? on Wi-Fi?)", args.addr);
-            return 3;
+    // Rungs 2-4 run on a blocking thread: the production wire shape
+    // (diag::prod_attempt) is std TcpStream + hand-driven rustls, the
+    // tls-j form proven against the real lockdownd. It prints the
+    // [2/4]..[4/4] lines itself and yields the in-TLS SessionID.
+    let (addr, port) = (args.addr, args.port);
+    let res = tokio::task::spawn_blocking(move || diag::prod_attempt(addr, port, &pairing)).await;
+    match res {
+        Ok(Ok(session_id)) => {
+            println!(
+                "PHASE1 OK: pairing -> connect -> StartSession -> TLS (software AES-GCM) -> StartSession; SessionID {session_id}"
+            );
+            0
         }
-        Err(_) => {
-            println!("[2/4] connect {}:62078: TIMED OUT after {} s (nothing carried the connection)", args.addr, STEP_TIMEOUT.as_secs());
-            return 3;
-        }
-    };
-    println!("[2/4] connect {}:62078: ok", args.addr);
-
-    // Rung 3: StartSession, which also upgrades this connection to TLS.
-    match tokio::time::timeout(STEP_TIMEOUT, lockdown.start_session(&pairing)).await {
-        Ok(Ok(_legacy)) => {}
-        Ok(Err(e)) => {
-            println!("[3/4] StartSession: FAILED: {e}");
-            return 4;
-        }
-        Err(_) => {
-            println!("[3/4] StartSession: TIMED OUT");
-            return 4;
+        Ok(Err(code)) => code,
+        Err(e) => {
+            println!("[probe] internal error: blocking task failed: {e:?}");
+            70
         }
     }
-    println!("[3/4] StartSession: ok (session live, connection now TLS)");
-
-    // On the TLS session, ask who answered, as a sanity check.
-    for key in ["UniqueDeviceID", "ProductVersion", "DeviceName"] {
-        match lockdown.get_value(Some(key), None).await {
-            Ok(v) => println!("       {key} = {}", v.as_string().unwrap_or("(non-string value)")),
-            Err(e) => println!("       {key}: FAILED: {e}"),
-        }
-    }
-
-    // Rung 4: StartService for the install service; its port is the goal.
-    let (port, ssl) = match tokio::time::timeout(STEP_TIMEOUT, lockdown.start_service(args.service.clone())).await {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            println!("[4/4] StartService({}): FAILED: {e}", args.service);
-            return 5;
-        }
-        Err(_) => {
-            println!("[4/4] StartService({}): TIMED OUT", args.service);
-            return 5;
-        }
-    };
-    println!(
-        "[4/4] StartService({}): PORT {port} (EnableServiceSSL: {ssl})",
-        args.service
-    );
-    println!("PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port {port}");
-    0
 }
 
 #[tokio::main]
