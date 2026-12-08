@@ -12,6 +12,10 @@ Same classic-lockdown framing as tests/mock_lockdownd.py, but:
   EnableServiceSSL True (com.apple.afc -> AFC_PORT, installation_proxy
   -> PROXY_PORT; anything else keeps the legacy 43210/True answer),
   matching the real device's v0.3.0 field answer,
+- a minimal syslog_relay fake (v0.3.3): StartService answers
+  SYSLOG_PORT with EnableServiceSSL False — the plaintext shape —
+  and the listener pushes a few syslog-shaped lines on connect,
+  then drains until the client closes,
 - a minimal AFC server (CFA6LPAA packets, in-memory files): MakeDir /
   FileOpen / Write / FileClose / GetFileInfo, printing the received
   size + sha256 when a file is closed,
@@ -41,10 +45,15 @@ VALUES = {
 }
 AFC_PORT = 43211
 PROXY_PORT = 43212
+SYSLOG_PORT = 43213
 SERVICE_PORTS = {
     "com.apple.afc": AFC_PORT,
     "com.apple.mobile.installation_proxy": PROXY_PORT,
+    "com.apple.syslog_relay": SYSLOG_PORT,
 }
+# Services StartService offers without SSL (the real syslog_relay
+# is plaintext; v0.3.3's svcprobe measures that shape).
+PLAINTEXT_SERVICES = {"com.apple.syslog_relay"}
 
 
 def recv_exact(conn, n):
@@ -95,7 +104,7 @@ def serve(conn):
                 send_plist(conn, {
                     "Service": svc,
                     "Port": SERVICE_PORTS[svc],
-                    "EnableServiceSSL": True,
+                    "EnableServiceSSL": svc not in PLAINTEXT_SERVICES,
                 })
             else:
                 send_plist(conn, {
@@ -274,6 +283,24 @@ def serve_proxy(conn):
         pass
 
 
+# ------------------------------------------------------------ syslog_relay
+def serve_syslog(conn):
+    """Plaintext fake: push a few syslog-shaped lines on connect
+    (the real relay streams without being asked), then drain."""
+    lines = [
+        b"<Notice> mock syslog_relay: streaming started\n",
+        b"<Debug> mock syslog_relay: heartbeat 0\n",
+    ]
+    for ln in lines:
+        conn.sendall(ln)
+    print(f"syslog: pushed {len(lines)} lines", flush=True)
+    try:
+        while conn.recv(4096):
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 62078
     state = AfcState()
@@ -285,6 +312,9 @@ def main():
     ).start()
     threading.Thread(
         target=listen_loop, args=(PROXY_PORT, serve_proxy, "proxy", ctx), daemon=True
+    ).start()
+    threading.Thread(
+        target=listen_loop, args=(SYSLOG_PORT, serve_syslog, "syslog"), daemon=True
     ).start()
     listen_loop(port, serve, "lockdown")
 
