@@ -7,7 +7,9 @@ Same classic-lockdown framing as tests/mock_lockdownd.py, but:
 - accepts connections in a loop, one thread per connection (the diag
   opens ~15 of them; install keeps the lockdown connection open while
   talking to the service ports, so serving must be concurrent),
-- TLS capped at 1.2, mirroring what the real iOS 15 lockdownd negotiates,
+- lockdown-upgrade TLS capped at 1.2, mirroring what the real iOS 15
+  lockdownd negotiates; the service-port context is uncapped since
+  v0.3.5 so the tls-k measurement can negotiate TLS 1.3 against it,
 - StartService answers per service with the Phase 2 mock ports and
   EnableServiceSSL True (com.apple.afc -> AFC_PORT, installation_proxy
   -> PROXY_PORT; anything else keeps the legacy 43210/True answer),
@@ -227,13 +229,16 @@ def serve_afc(conn, state):
 
 def service_ctx():
     """TLS context for the Phase 2 service ports: same device cert
-    and shape as the lockdown upgrade (client cert optional, TLS 1.2
-    cap) — the real device's services present the device identity."""
+    and shape as the lockdown upgrade (client cert optional) — the
+    real device's services present the device identity. No version
+    cap since v0.3.5: the tls-k measurement offers TLS 1.3 + 1.2
+    and must be able to negotiate 1.3 here (the lockdown upgrade
+    context keeps its 1.2 cap — the session path is tls-j by
+    design, and nothing else uses this context)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(f"{D}/device.pem", f"{D}/device-key.pem")
     ctx.verify_mode = ssl.CERT_OPTIONAL
     ctx.load_verify_locations(cafile=f"{D}/root.pem")
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     return ctx
 
 
