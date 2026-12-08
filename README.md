@@ -21,8 +21,8 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.9`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,512,204 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.9/eiliash
+- 版本：`v0.1.10`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,533,516 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.10/eiliash
 - SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
 
 ## 手動跑法（指令可直接貼）
@@ -116,8 +116,15 @@ diag 各連線的目標埠可改（預設 62078 不變；一般 probe
 判別。phase A（idevice 路）仍固定 62078、非預設埠時
 必敗、不列入判讀。
 
+第八輪（v0.1.10）加 tls-i：與 tls-g 同形（手驅、單寫、留底），
+唯一變量是 provider 只留 ChaCha20-Poly1305 套件（TLS 1.3／1.2
+各一）。起因是 KAT 真機場定罪 AES-GCM 在 iSH 內算錯（§10）：
+金鑰導出與簽名皆對、唯 AES-GCM seal 為垃圾，伺服器驗不過
+Finished 才回 bad_record_mac。tls-i 繞開 AES 硬體路；
+kat 同版加第十項 chacha20-poly1305 seal 自檢。
+
 另有獨立子命令 `./eiliash kat`（v0.1.9，非量測輪次）：
-crypto 已知答案自檢九項（SHA-256/384、HMAC、AES-GCM、
+crypto 已知答案自檢十項（SHA-256/384、HMAC、AES-GCM、
 P-256 ECDH 一致性＋ECDSA 驗證、TLS1.2 PRF-SHA384、
 RSA 簽名），期望值由 OpenSSL 產出；無網路、無配對檔，
 專為分離「執行環境內密碼學計算」與其他嫌疑（TLS-DESK §9）。
