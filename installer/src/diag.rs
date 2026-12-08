@@ -2454,11 +2454,14 @@ fn manual_attempt(
 // tls-j shape that passed against the real lockdownd (TLS-DESK §11):
 // manual_attempt's plaintext prologue, then its hand-driven staged
 // handshake (delay 0, flight coalesced into one write) with
-// VARIANT_TLS_J's config — the software-AES-GCM provider — and, the
-// one thing the measurement forms never did, a second StartSession
-// inside the finished TLS session. Returns the SessionID of that
-// in-TLS session; failures carry the plain probe's exit code for the
-// rung they died on (3 connect, 4 plaintext/TLS, 5 in-TLS session).
+// VARIANT_TLS_J's config — the software-AES-GCM provider. The
+// session opened in plaintext stays bound to the connection across
+// the upgrade (v0.2.0 field verdict: a second StartSession inside
+// TLS is answered Error "SessionActive"), so since v0.2.1 rung 4
+// verifies that session in-TLS with a GetValue instead of reopening
+// it. Returns the plaintext session's SessionID; failures carry the
+// plain probe's exit code for the rung they died on (3 connect,
+// 4 plaintext/TLS, 5 in-TLS session check).
 // The [n/4] lines are printed here, as the stages complete.
 
 pub(crate) fn prod_attempt(
@@ -2487,7 +2490,9 @@ pub(crate) fn prod_attempt(
     };
 
     // Plaintext prologue: manual_attempt's three packets, same shape.
-    let plain: Result<(), String> = (|| {
+    // Yields the SessionID: the session it opens survives the TLS
+    // upgrade (rung 4 verifies it, it cannot be reopened).
+    let plain: Result<String, String> = (|| {
         let mut q = Dictionary::new();
         q.insert("Label".to_string(), Value::String("eiliash".to_string()));
         q.insert("Request".to_string(), Value::String("QueryType".to_string()));
@@ -2512,12 +2517,18 @@ pub(crate) fn prod_attempt(
                 resp.get("EnableSessionSSL")
             ));
         }
-        Ok(())
+        match resp.get("SessionID") {
+            Some(Value::String(id)) => Ok(id.clone()),
+            other => Err(format!("StartSession response: SessionID = {other:?}")),
+        }
     })();
-    if let Err(e) = plain {
-        println!("[3/4] StartSession (plaintext): FAILED: {e}");
-        return Err(4);
-    }
+    let session_id = match plain {
+        Ok(id) => id,
+        Err(e) => {
+            println!("[3/4] StartSession (plaintext): FAILED: {e}");
+            return Err(4);
+        }
+    };
 
     // TLS upgrade: tls-j's config and manual_attempt's staged drive
     // (hello in one write, read until the client flight is queued,
@@ -2578,41 +2589,44 @@ pub(crate) fn prod_attempt(
         return Err(4);
     }
     println!(
-        "[3/4] StartSession: ok; TLS upgrade (software AES-GCM): ok (negotiated version {:?}, cipher {:?})",
+        "[3/4] StartSession: ok (SessionID = {session_id}); TLS upgrade (software AES-GCM): ok (negotiated version {:?}, cipher {:?})",
         conn.protocol_version(),
         conn.negotiated_cipher_suite()
     );
 
-    // StartSession again, inside the TLS session; its SessionID is
-    // the production result.
+    // Session check inside TLS: the plaintext session is bound to
+    // this connection and still live after the upgrade (a second
+    // StartSession is refused with Error "SessionActive"), so prove
+    // the encrypted channel serves the session with a GetValue.
     let mut stream = rustls::Stream::new(&mut conn, &mut io);
-    let sess: Result<Dictionary, String> = (|| {
-        let mut s = Dictionary::new();
-        s.insert("Label".to_string(), Value::String("eiliash".to_string()));
-        s.insert("Request".to_string(), Value::String("StartSession".to_string()));
-        s.insert("HostID".to_string(), Value::String(pairing.host_id.clone()));
-        s.insert("SystemBUID".to_string(), Value::String(pairing.system_buid.clone()));
-        std_send_frame(&mut stream, &s)?;
+    let check: Result<Dictionary, String> = (|| {
+        let mut g = Dictionary::new();
+        g.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        g.insert("Request".to_string(), Value::String("GetValue".to_string()));
+        g.insert("Key".to_string(), Value::String("ProductType".to_string()));
+        std_send_frame(&mut stream, &g)?;
         std_recv_dict(&mut stream)
     })();
-    let resp = match sess {
+    let resp = match check {
         Ok(r) => r,
         Err(e) => {
-            println!("[4/4] StartSession (over TLS): FAILED: {e}");
+            println!("[4/4] session check (over TLS): FAILED: {e}");
             return Err(5);
         }
     };
     if let Some(e) = resp.get("Error") {
-        println!("[4/4] StartSession (over TLS): FAILED: device replied Error {e:?}");
+        println!("[4/4] session check (over TLS): FAILED: device replied Error {e:?}");
         return Err(5);
     }
-    match resp.get("SessionID") {
-        Some(Value::String(id)) => {
-            println!("[4/4] StartSession (over TLS): SessionID = {id}");
-            Ok(id.clone())
+    match resp.get("Value") {
+        Some(Value::String(pt)) => {
+            println!(
+                "[4/4] session check (over TLS): ok (SessionID = {session_id}, ProductType = {pt})"
+            );
+            Ok(session_id)
         }
         other => {
-            println!("[4/4] StartSession (over TLS): FAILED: SessionID = {other:?}");
+            println!("[4/4] session check (over TLS): FAILED: Value = {other:?}");
             Err(5)
         }
     }

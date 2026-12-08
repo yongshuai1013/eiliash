@@ -9,7 +9,9 @@
 //!      (crate::swgcm via diag::prod_attempt, the tls-j shape proven
 //!      against the real lockdownd; ring's AES hardware path computes
 //!      garbage inside iSH, TLS-DESK §10/§11)
-//!   4. StartSession again inside the TLS session -> its SessionID
+//!   4. session check inside TLS (GetValue): the plaintext session
+//!      stays bound to the connection across the upgrade (a second
+//!      StartSession is refused, Error "SessionActive"; since v0.2.1)
 //! Each rung prints its own line and has its own exit code, so a field run
 //! says exactly which rung it died on. This file is only the shell:
 //! arguments, timeouts, reporting; the wire work is diag::prod_attempt.
@@ -325,13 +327,13 @@ async fn run_inner() -> i32 {
     // Rungs 2-4 run on a blocking thread: the production wire shape
     // (diag::prod_attempt) is std TcpStream + hand-driven rustls, the
     // tls-j form proven against the real lockdownd. It prints the
-    // [2/4]..[4/4] lines itself and yields the in-TLS SessionID.
+    // [2/4]..[4/4] lines itself and yields the session's SessionID.
     let (addr, port) = (args.addr, args.port);
     let res = tokio::task::spawn_blocking(move || diag::prod_attempt(addr, port, &pairing)).await;
     match res {
         Ok(Ok(session_id)) => {
             println!(
-                "PHASE1 OK: pairing -> connect -> StartSession -> TLS (software AES-GCM) -> StartSession; SessionID {session_id}"
+                "PHASE1 OK: pairing -> connect -> StartSession -> TLS (software AES-GCM) -> session check (GetValue); SessionID {session_id}"
             );
             0
         }
