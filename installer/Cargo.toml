@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"
@@ -28,6 +28,9 @@ libc = "0.2"
 # not touch these; idevice still does all of its protocol work.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# `eiliash kat` only (v0.1.9): known-answer tests against the same ring
+# the TLS stack links; not used by probe/diag paths.
+ring = "0.17"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [profile.release]

@@ -25,6 +25,7 @@ use idevice::provider::TcpProvider;
 use idevice::services::lockdown::LockdownClient;
 
 mod diag;
+mod kat;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
@@ -47,6 +48,8 @@ fn print_help() -> ! {
     println!("  --port <n>    diag-mode target port (default 62078); the plain");
     println!("                probe always uses 62078 (idevice's provider)");
     println!("  --help        this text");
+    println!();
+    println!("eiliash kat     crypto known-answer self-test (no network, no pairing)");
     std::process::exit(0);
 }
 
@@ -276,6 +279,9 @@ fn scan_log_setting(argv: &[String]) -> Option<PathBuf> {
 
 async fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("kat") {
+        return kat::run();
+    }
     if argv.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print_help();
     }
