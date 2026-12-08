@@ -20,7 +20,10 @@
 //! StartService com.apple.afc, upload the IPA into PublicStaging over
 //! AFC, then StartService com.apple.mobile.installation_proxy and
 //! stream its Install until Status "Complete" (install.rs). Steps
-//! print [1/5]..[5/5], each with its own exit code.
+//! print [1/5]..[5/5], each with its own exit code. Since v0.3.1 the
+//! service connections honour EnableServiceSSL: the real device asks
+//! for TLS there too, so they handshake with the lockdown upgrade's
+//! own config (software AES-GCM) before speaking AFC / instproxy.
 //!
 //! `--log <file>` (v0.1.4) tees all output (stdout + stderr) to a file at
 //! fd level, so a field run can be handed over as one file; `--diag`

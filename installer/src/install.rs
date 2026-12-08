@@ -11,30 +11,45 @@
 //!
 //! AFC uses the idevice crate's AfcClient over an Idevice built from
 //! our own tokio TcpStream (Idevice::new takes any Box<dyn ReadWrite>;
-//! the service connections are plaintext and independent, they never
-//! touch idevice's lockdown/usbmux flow or its TLS). The instproxy
-//! message loop is hand-rolled on the TcpStream because idevice's
+//! the service connections are independent, they never touch idevice's
+//! lockdown/usbmux flow or its TLS). The instproxy message loop is
+//! hand-rolled on the service stream because idevice's
 //! send_plist/read_plist are not pub and InstallationProxyClient's
 //! progress callback exposes only PercentComplete — this loop needs
 //! the Status strings and the raw Error field. Its framing is byte-
 //! identical to idevice's: u32 BE length + XML plist.
+//!
+//! v0.3.1: service-layer TLS. The v0.3.0 field run showed the real
+//! device answering StartService with EnableServiceSSL=true (for AFC,
+//! and installation_proxy is expected to match): on this device the
+//! service connections are TLS too, with the same identity as the
+//! lockdown session. When a service asks for SSL, connect_service
+//! runs a TLS client handshake first — the config is diag's
+//! build_config(pairing, &VARIANT_TLS_J), byte-identical to the
+//! lockdown upgrade (software AES-GCM provider, pairing identity,
+//! NoVerify); no default-provider config is ever constructed.
+//! idevice's ReadWrite is tokio-shaped (AsyncRead + AsyncWrite), so
+//! the TLS side is tokio-rustls over the TcpStream, whose TlsStream
+//! satisfies the ReadWrite blanket impl like the plain stream does.
 //!
 //! Exit codes: 2 pairing/local IPA, 3 connect, 4 session/TLS,
 //! 5 StartService, 6 AFC, 7 installation_proxy.
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::afc::AfcClient;
 use idevice::pairing_file::PairingFile;
-use idevice::Idevice;
+use idevice::{Idevice, ReadWrite};
 use plist::{Dictionary, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
-use crate::diag::{prod_open, Phase1Mode, ProdSession};
+use crate::diag::{build_config, prod_open, Phase1Mode, ProdSession, VARIANT_TLS_J};
 
 const AFC_SERVICE: &str = "com.apple.afc";
 const INSTPROXY_SERVICE: &str = "com.apple.mobile.installation_proxy";
@@ -46,7 +61,7 @@ async fn start_service(
     session: ProdSession,
     service: &'static str,
     step: &str,
-) -> Result<(ProdSession, u16), i32> {
+) -> Result<(ProdSession, u16, bool), i32> {
     let joined = tokio::task::spawn_blocking(move || {
         let mut s = session;
         let r = s.start_service(service);
@@ -61,15 +76,13 @@ async fn start_service(
         }
     };
     match res {
-        Ok((port, false)) => {
-            println!("{step} StartService {service}: ok (port {port})");
-            Ok((session, port))
-        }
-        Ok((port, true)) => {
-            println!(
-                "{step} StartService {service}: FAILED: device answered EnableServiceSSL=true (port {port}); SSL service connections are not supported"
-            );
-            Err(5)
+        Ok((port, ssl)) => {
+            if ssl {
+                println!("{step} StartService {service}: ok (port {port}, TLS)");
+            } else {
+                println!("{step} StartService {service}: ok (port {port})");
+            }
+            Ok((session, port, ssl))
         }
         Err(e) => {
             println!("{step} StartService {service}: FAILED: {e}");
@@ -78,14 +91,47 @@ async fn start_service(
     }
 }
 
+/// Fresh connection to a service port. When the device asked for
+/// SSL (EnableServiceSSL), the TLS client handshake runs before any
+/// protocol byte, with the lockdown upgrade's exact config
+/// (build_config + VARIANT_TLS_J: software AES-GCM provider,
+/// pairing client identity, NoVerify) and its server name.
+async fn connect_service(
+    pairing: &PairingFile,
+    addr: IpAddr,
+    port: u16,
+    ssl: bool,
+) -> Result<Box<dyn ReadWrite>, String> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((addr, port)))
+        .await
+        .map_err(|_| format!("connect {addr}:{port}: timed out"))?
+        .map_err(|e| format!("connect {addr}:{port}: {e}"))?;
+    if !ssl {
+        return Ok(Box::new(stream));
+    }
+    let config = build_config(pairing, &VARIANT_TLS_J).map_err(|e| format!("TLS config: {e}"))?;
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name = rustls::pki_types::ServerName::try_from("Device")
+        .map_err(|e| format!("server name: {e:?}"))?;
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
+        .await
+        .map_err(|_| format!("TLS handshake {addr}:{port}: timed out"))?
+        .map_err(|e| format!("TLS handshake {addr}:{port}: {e}"))?;
+    Ok(Box::new(tls))
+}
+
 /// [3/5]: AFC upload of the IPA into PublicStaging + size verify.
-async fn afc_upload(addr: IpAddr, port: u16, file_name: &str, bytes: &[u8]) -> Result<(), i32> {
+async fn afc_upload(
+    pairing: &PairingFile,
+    addr: IpAddr,
+    port: u16,
+    ssl: bool,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(), i32> {
     let run = async {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((addr, port)))
-            .await
-            .map_err(|_| format!("connect {addr}:{port}: timed out"))?
-            .map_err(|e| format!("connect {addr}:{port}: {e}"))?;
-        let idev = Idevice::new(Box::new(stream), "eiliash");
+        let stream = connect_service(pairing, addr, port, ssl).await?;
+        let idev = Idevice::new(stream, "eiliash");
         let mut afc = AfcClient::new(idev);
         // Mirror idevice's own ensure_public_staging: stat first,
         // create only when the stat fails.
@@ -131,7 +177,10 @@ async fn afc_upload(addr: IpAddr, port: u16, file_name: &str, bytes: &[u8]) -> R
     }
 }
 
-async fn send_dict(stream: &mut TcpStream, dict: &Dictionary) -> Result<(), String> {
+async fn send_dict<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    dict: &Dictionary,
+) -> Result<(), String> {
     let mut buf = Vec::new();
     Value::Dictionary(dict.clone())
         .to_writer_xml(&mut buf)
@@ -149,7 +198,9 @@ async fn send_dict(stream: &mut TcpStream, dict: &Dictionary) -> Result<(), Stri
     Ok(())
 }
 
-async fn recv_dict(stream: &mut TcpStream) -> Result<Dictionary, String> {
+async fn recv_dict<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<Dictionary, String> {
     let mut hdr = [0u8; 4];
     stream
         .read_exact(&mut hdr)
@@ -171,12 +222,17 @@ async fn recv_dict(stream: &mut TcpStream) -> Result<Dictionary, String> {
 }
 
 /// [4/5] second half: the Install command and its status stream.
-async fn instproxy_install(addr: IpAddr, port: u16, remote_path: &str) -> Result<(), i32> {
+/// One loop for both shapes: `stream` is the plaintext TcpStream or
+/// the TLS stream, whichever connect_service produced.
+async fn instproxy_install(
+    pairing: &PairingFile,
+    addr: IpAddr,
+    port: u16,
+    ssl: bool,
+    remote_path: &str,
+) -> Result<(), i32> {
     let run = async {
-        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((addr, port)))
-            .await
-            .map_err(|_| format!("connect {addr}:{port}: timed out"))?
-            .map_err(|e| format!("connect {addr}:{port}: {e}"))?;
+        let mut stream = connect_service(pairing, addr, port, ssl).await?;
         let mut options = Dictionary::new();
         options.insert(
             "PackageType".to_string(),
@@ -265,23 +321,24 @@ pub(crate) async fn run_install(
     };
 
     // [2/5] AFC service.
-    let (session, afc_port) = match start_service(session, AFC_SERVICE, "[2/5]").await {
+    let (session, afc_port, afc_ssl) = match start_service(session, AFC_SERVICE, "[2/5]").await {
         Ok(v) => v,
         Err(code) => return code,
     };
 
     // [3/5] Upload.
-    if let Err(code) = afc_upload(addr, afc_port, &file_name, &bytes).await {
+    if let Err(code) = afc_upload(pairing, addr, afc_port, afc_ssl, &file_name, &bytes).await {
         return code;
     }
 
     // [4/5] installation_proxy service + Install.
-    let (_session, proxy_port) = match start_service(session, INSTPROXY_SERVICE, "[4/5]").await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (_session, proxy_port, proxy_ssl) =
+        match start_service(session, INSTPROXY_SERVICE, "[4/5]").await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let remote = format!("PublicStaging/{file_name}");
-    if let Err(code) = instproxy_install(addr, proxy_port, &remote).await {
+    if let Err(code) = instproxy_install(pairing, addr, proxy_port, proxy_ssl, &remote).await {
         return code;
     }
 

@@ -434,7 +434,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 }
 
 #[derive(Clone, Copy)]
-struct Variant {
+pub(crate) struct Variant {
     tag: &'static str,
     desc: &'static str,
     tls12_only: bool,
@@ -493,7 +493,7 @@ const VARIANT_TLS_I: Variant = Variant {
 /// ring's two RSA AES-GCM suites rebuilt on the software AEAD in
 /// crate::swgcm. build_config tells it apart solely by `swgcm`.
 /// Kept out of VARIANTS; runs hand-driven like tls-g/h/i.
-const VARIANT_TLS_J: Variant = Variant {
+pub(crate) const VARIANT_TLS_J: Variant = Variant {
     tag: "tls-j",
     desc: "switch (j): software AES-GCM suites only (ring AES path convicted by KAT)",
     tls12_only: false,
@@ -721,7 +721,7 @@ fn sw_suite(
     rustls::SupportedCipherSuite::Tls12(leaked)
 }
 
-fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
+pub(crate) fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store
