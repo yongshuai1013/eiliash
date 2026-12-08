@@ -2459,24 +2459,86 @@ fn manual_attempt(
 // the upgrade (v0.2.0 field verdict: a second StartSession inside
 // TLS is answered Error "SessionActive"), so since v0.2.1 rung 4
 // verifies that session in-TLS with a GetValue instead of reopening
-// it. Returns the plaintext session's SessionID; failures carry the
-// plain probe's exit code for the rung they died on (3 connect,
-// 4 plaintext/TLS, 5 in-TLS session check).
-// The [n/4] lines are printed here, as the stages complete.
+// it.
+// v0.3.0: the ladder up to the TLS upgrade is factored into
+// prod_open(), which returns a live ProdSession. prod_attempt()
+// (the probe) adds its rung-4 GetValue check on top; install
+// (install.rs) drives StartService / AFC / installation_proxy over
+// the same session. prod_open's printed lines depend on the mode:
+// Probe keeps the [n/4] ladder lines exactly as they were; Install
+// reports the whole ladder as its [1/5] step. Failures carry the
+// exit code of the stage they died on (3 connect, 4 plaintext/TLS,
+// 5 in-TLS request for the probe's rung 4).
 
-pub(crate) fn prod_attempt(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase1Mode {
+    Probe,
+    Install,
+}
+
+/// A live classic-lockdown session: TLS (software AES-GCM) already
+/// up over the connection the plaintext StartSession was opened on;
+/// the session stays bound to this connection.
+pub(crate) struct ProdSession {
+    conn: rustls::ClientConnection,
+    io: CountIo,
+    pub session_id: String,
+}
+
+impl ProdSession {
+    /// One plist request/response round-trip inside the TLS session.
+    pub(crate) fn request(&mut self, dict: &Dictionary) -> Result<Dictionary, String> {
+        let mut stream = rustls::Stream::new(&mut self.conn, &mut self.io);
+        std_send_frame(&mut stream, dict)?;
+        std_recv_dict(&mut stream)
+    }
+
+    /// StartService inside the session; returns (Port, EnableServiceSSL).
+    pub(crate) fn start_service(&mut self, service: &str) -> Result<(u16, bool), String> {
+        let mut d = Dictionary::new();
+        d.insert("Label".to_string(), Value::String("eiliash".to_string()));
+        d.insert("Request".to_string(), Value::String("StartService".to_string()));
+        d.insert("Service".to_string(), Value::String(service.to_string()));
+        let resp = self.request(&d)?;
+        if let Some(e) = resp.get("Error") {
+            return Err(format!("device replied Error {e:?}"));
+        }
+        let port = match resp.get("Port") {
+            Some(Value::Integer(i)) => {
+                let p = i
+                    .as_unsigned()
+                    .ok_or_else(|| "StartService response: Port is negative".to_string())?;
+                u16::try_from(p)
+                    .map_err(|_| "StartService response: Port out of range".to_string())?
+            }
+            other => return Err(format!("StartService response: Port = {other:?}")),
+        };
+        let ssl = matches!(resp.get("EnableServiceSSL"), Some(Value::Boolean(true)));
+        Ok((port, ssl))
+    }
+}
+
+pub(crate) fn prod_open(
     addr: std::net::IpAddr,
     port: u16,
     pairing: &PairingFile,
-) -> Result<String, i32> {
+    mode: Phase1Mode,
+) -> Result<ProdSession, i32> {
+    let probe = mode == Phase1Mode::Probe;
     let sock = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => {
-            println!("[2/4] connect {addr}:{port}: FAILED: {e:?}");
+            if probe {
+                println!("[2/4] connect {addr}:{port}: FAILED: {e:?}");
+            } else {
+                println!("[1/5] session: FAILED: connect {addr}:{port}: {e:?}");
+            }
             return Err(3);
         }
     };
-    println!("[2/4] connect {addr}:{port}: ok");
+    if probe {
+        println!("[2/4] connect {addr}:{port}: ok");
+    }
     let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
     let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
     let mut io = CountIo {
@@ -2525,7 +2587,11 @@ pub(crate) fn prod_attempt(
     let session_id = match plain {
         Ok(id) => id,
         Err(e) => {
-            println!("[3/4] StartSession (plaintext): FAILED: {e}");
+            if probe {
+                println!("[3/4] StartSession (plaintext): FAILED: {e}");
+            } else {
+                println!("[1/5] session: FAILED: StartSession (plaintext): {e}");
+            }
             return Err(4);
         }
     };
@@ -2536,21 +2602,33 @@ pub(crate) fn prod_attempt(
     let config = match build_config(pairing, &VARIANT_TLS_J) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: config: {e}");
+            if probe {
+                println!("[3/4] TLS upgrade (software AES-GCM): FAILED: config: {e}");
+            } else {
+                println!("[1/5] session: FAILED: TLS upgrade (software AES-GCM): config: {e}");
+            }
             return Err(4);
         }
     };
     let server_name = match rustls::pki_types::ServerName::try_from("Device") {
         Ok(n) => n,
         Err(e) => {
-            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: server name: {e:?}");
+            if probe {
+                println!("[3/4] TLS upgrade (software AES-GCM): FAILED: server name: {e:?}");
+            } else {
+                println!("[1/5] session: FAILED: TLS upgrade (software AES-GCM): server name: {e:?}");
+            }
             return Err(4);
         }
     };
     let mut conn = match rustls::ClientConnection::new(config, server_name) {
         Ok(c) => c,
         Err(e) => {
-            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: client connection: {e:?}");
+            if probe {
+                println!("[3/4] TLS upgrade (software AES-GCM): FAILED: client connection: {e:?}");
+            } else {
+                println!("[1/5] session: FAILED: TLS upgrade (software AES-GCM): client connection: {e:?}");
+            }
             return Err(4);
         }
     };
@@ -2585,27 +2663,50 @@ pub(crate) fn prod_attempt(
         Ok(())
     })();
     if let Err(e) = hs {
-        println!("[3/4] TLS upgrade (software AES-GCM): FAILED: {e}");
+        if probe {
+            println!("[3/4] TLS upgrade (software AES-GCM): FAILED: {e}");
+        } else {
+            println!("[1/5] session: FAILED: TLS upgrade (software AES-GCM): {e}");
+        }
         return Err(4);
     }
-    println!(
-        "[3/4] StartSession: ok (SessionID = {session_id}); TLS upgrade (software AES-GCM): ok (negotiated version {:?}, cipher {:?})",
-        conn.protocol_version(),
-        conn.negotiated_cipher_suite()
-    );
+    if probe {
+        println!(
+            "[3/4] StartSession: ok (SessionID = {session_id}); TLS upgrade (software AES-GCM): ok (negotiated version {:?}, cipher {:?})",
+            conn.protocol_version(),
+            conn.negotiated_cipher_suite()
+        );
+    } else {
+        println!(
+            "[1/5] session: ok (connect {addr}:{port}; StartSession SessionID = {session_id}; TLS upgrade (software AES-GCM): ok, negotiated version {:?}, cipher {:?})",
+            conn.protocol_version(),
+            conn.negotiated_cipher_suite()
+        );
+    }
+    Ok(ProdSession {
+        conn,
+        io,
+        session_id,
+    })
+}
+
+pub(crate) fn prod_attempt(
+    addr: std::net::IpAddr,
+    port: u16,
+    pairing: &PairingFile,
+) -> Result<String, i32> {
+    let mut session = prod_open(addr, port, pairing, Phase1Mode::Probe)?;
 
     // Session check inside TLS: the plaintext session is bound to
     // this connection and still live after the upgrade (a second
     // StartSession is refused with Error "SessionActive"), so prove
     // the encrypted channel serves the session with a GetValue.
-    let mut stream = rustls::Stream::new(&mut conn, &mut io);
     let check: Result<Dictionary, String> = (|| {
         let mut g = Dictionary::new();
         g.insert("Label".to_string(), Value::String("eiliash".to_string()));
         g.insert("Request".to_string(), Value::String("GetValue".to_string()));
         g.insert("Key".to_string(), Value::String("ProductType".to_string()));
-        std_send_frame(&mut stream, &g)?;
-        std_recv_dict(&mut stream)
+        session.request(&g)
     })();
     let resp = match check {
         Ok(r) => r,
@@ -2621,9 +2722,10 @@ pub(crate) fn prod_attempt(
     match resp.get("Value") {
         Some(Value::String(pt)) => {
             println!(
-                "[4/4] session check (over TLS): ok (SessionID = {session_id}, ProductType = {pt})"
+                "[4/4] session check (over TLS): ok (SessionID = {}, ProductType = {pt})",
+                session.session_id
             );
-            Ok(session_id)
+            Ok(session.session_id.clone())
         }
         other => {
             println!("[4/4] session check (over TLS): FAILED: Value = {other:?}");

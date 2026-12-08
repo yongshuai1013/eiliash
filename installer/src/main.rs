@@ -16,6 +16,12 @@
 //! says exactly which rung it died on. This file is only the shell:
 //! arguments, timeouts, reporting; the wire work is diag::prod_attempt.
 //!
+//! Phase 2 (`install`, v0.3.0): on top of the Phase 1 session —
+//! StartService com.apple.afc, upload the IPA into PublicStaging over
+//! AFC, then StartService com.apple.mobile.installation_proxy and
+//! stream its Install until Status "Complete" (install.rs). Steps
+//! print [1/5]..[5/5], each with its own exit code.
+//!
 //! `--log <file>` (v0.1.4) tees all output (stdout + stderr) to a file at
 //! fd level, so a field run can be handed over as one file; `--diag`
 //! without `--log` defaults to ~/eiliash-diag.log.
@@ -27,13 +33,14 @@ use std::path::PathBuf;
 use idevice::pairing_file::PairingFile;
 
 mod diag;
+mod install;
 mod kat;
 mod swgcm;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
 
-const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]";
+const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]\n       eiliash install --pairing <file.plist> --ipa <path> [--addr <ip>] [--port <n>] [--log <file>]\n       eiliash kat";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -50,6 +57,9 @@ fn print_help() -> ! {
     println!("  --port <n>    target port (default 62078)");
     println!("  --help        this text");
     println!();
+    println!("eiliash install --pairing <file.plist> --ipa <path> [--addr <ip>] [--port <n>]");
+    println!("                install an IPA over the Phase 1 session (AFC upload");
+    println!("                into PublicStaging, then installation_proxy Install)");
     println!("eiliash kat     crypto known-answer self-test (no network, no pairing)");
     std::process::exit(0);
 }
@@ -303,7 +313,74 @@ async fn run() -> i32 {
     code
 }
 
+fn parse_install_args(argv: &[String]) -> (PathBuf, PathBuf, IpAddr, u16) {
+    let mut pairing: Option<PathBuf> = None;
+    let mut ipa: Option<PathBuf> = None;
+    let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
+    let mut port: u16 = 62078;
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--pairing" => {
+                i += 1;
+                pairing = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            "--ipa" => {
+                i += 1;
+                ipa = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            "--addr" => {
+                i += 1;
+                addr = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--port" => {
+                i += 1;
+                port = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--log" => {
+                // Consumed by the tee (scan_log_setting); skip its value.
+                i += 1;
+            }
+            "--help" | "-h" => print_help(),
+            _ => usage(),
+        }
+        i += 1;
+    }
+    (
+        pairing.unwrap_or_else(|| usage()),
+        ipa.unwrap_or_else(|| usage()),
+        addr,
+        port,
+    )
+}
+
+async fn run_install_cmd() -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    let (pairing_path, ipa_path, addr, port) = parse_install_args(&argv);
+    let pairing = match PairingFile::read_from_file(&pairing_path) {
+        Ok(p) => p,
+        Err(e) => {
+            println!(
+                "[1/5] session: FAILED: pairing file {}: {e}",
+                pairing_path.display()
+            );
+            return 2;
+        }
+    };
+    install::run_install(&pairing, addr, port, &ipa_path).await
+}
+
 async fn run_inner() -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("install") {
+        return run_install_cmd().await;
+    }
     let args = parse_args();
     if args.diag {
         return diag::run(&args).await;
