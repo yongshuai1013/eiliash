@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"
@@ -39,6 +39,21 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 rsa = { version = "0.9", features = ["sha2"] }
 x509-cert = { version = "0.2", default-features = false, features = ["builder", "pem", "hazmat"] }
 sha2 = { version = "0.10", features = ["oid"] }
+# `eiliash pair` key generation only (v0.3.8): the rsa crate's own
+# prime search (num-bigint-dig's gen_prime, 21-round Miller-Rabin +
+# Lucas per surviving candidate) is the slowest step of the pair
+# ceremony under iSH emulation. crypto-primes finds the two primes
+# instead (sieve + BPSW, crypto-bigint Montgomery arithmetic) and
+# the key is assembled through RsaPrivateKey::from_components; the
+# RNG is a ChaCha8 seeded once from the OS, so the search runs
+# in-process. num-bigint-dig / num-integer are the rsa crate's own
+# arithmetic crates, promoted to direct deps for lcm / mod_inverse.
+crypto-primes = "=0.7.0-pre.9"
+crypto-bigint = { version = "=0.7.0-rc.27", default-features = false, features = ["rand_core", "alloc"] }
+rand = { version = "0.10", features = ["chacha"] }
+rand_core = "0.10"
+num-bigint-dig = "0.8"
+num-integer = "0.1"
 
 [profile.release]
 strip = true

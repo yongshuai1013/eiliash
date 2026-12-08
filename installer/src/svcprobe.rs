@@ -92,6 +92,12 @@
 //! v0.3.7 adds `pair` (pair.rs) to vary the record; this probe is
 //! the unchanged instrument re-run against the fresh record.
 //!
+//! v0.3.8: no new section either. The v0.3.7 pair field run died at
+//! GetValue DevicePublicKey (GetProhibited on the unpaired loopback
+//! connection), so v0.3.8 changes only pair: a four-rung key-fetch
+//! fallback chain, --base-pairing, and a faster prime search. This
+//! probe is still the unchanged instrument.
+//!
 //! v0.3.6: the v0.3.5 field run closed the version cell too —
 //! offered 1.3 + 1.2, the device itself picked 1.2 and the
 //! connection died in the same shape. Every protocol-shape cell
@@ -1018,7 +1024,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.7): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.8): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).

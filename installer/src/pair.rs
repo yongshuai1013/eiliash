@@ -1,4 +1,5 @@
-//! pair subcommand (v0.3.7): mint a brand-new classic-lockdown
+//! pair subcommand (v0.3.7; fallback key-fetch chain and fast
+//! key generation v0.3.8): mint a brand-new classic-lockdown
 //! pairing record from scratch and save it as a pairing file.
 //!
 //! Why: the Phase 2 service-connection deaths (v0.3.1..v0.3.6) left
@@ -16,9 +17,8 @@
 //!     BasicConstraints critical CA:TRUE, no KeyUsage;
 //!   - host cert: root-signed, serial 0, empty DN, BC critical
 //!     CA:FALSE, KeyUsage critical digitalSignature+keyEncipherment;
-//!   - device cert: root-signed over the device public key fetched
-//!     via GetValue DevicePublicKey; same shape as the host cert
-//!     plus SubjectKeyIdentifier (hash method);
+//!   - device cert: root-signed over the device public key; same
+//!     shape as the host cert plus SubjectKeyIdentifier (hash);
 //!   - the Pair request's PairRecord is the full record minus the
 //!     two private keys; the reply contributes only the EscrowBag.
 //! Waiting states (PairingDialogResponsePending / PasswordProtected)
@@ -26,26 +26,56 @@
 //! verbatim and aborts. The output file is written only on success,
 //! never over an existing file, and is re-loaded through the normal
 //! PairingFile path plus the phase-0 self-check before [pair] OK.
+//!
+//! v0.3.8: the v0.3.7 field run died at the first fetch — on an
+//! unpaired connection over the LocalDevVPN loopback, GetValue
+//! DevicePublicKey came back GetProhibited. Desk verdict
+//! (PAIR-GETPROHIBITED-DESK): our request shape matches all three
+//! reference stacks exactly; the standing explanation is a
+//! connection-class gate on unpaired key fetches over network-class
+//! connections. So the fetch is now a chain of rungs, each printed:
+//!   1. named GetValue DevicePublicKey (the v0.3.7 path);
+//!   2. keyless GetValue — the full value table, pick the key out
+//!      (the path pymobiledevice3's _initialize actually uses);
+//!   3. with --base-pairing: the base record's own DeviceCertificate
+//!      carries the device key — extract its SPKI locally, no wire;
+//!   4. with --base-pairing: ask again inside a TLS session opened
+//!      with the base record (diag::prod_open).
+//! Whichever rung lands the key, the Pair request itself still goes
+//! over a fresh plaintext connection in the classic shape. Two
+//! v0.3.7 self-inflicted steps are gone: SystemBUID is never fetched
+//! from the device (all three stacks source it host-side; the base
+//! record's value is reused, or a fresh UUID is minted), and UDID
+//! is not fetched before pairing (the base record's is reused or
+//! the field is omitted). Key generation also changed — see
+//! rsa_key() — same output shape, faster search.
 
 use std::net::{IpAddr, TcpStream as StdTcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crypto_bigint::U1024;
 use idevice::pairing_file::PairingFile;
+use num_bigint_dig::traits::ModInverse;
+use num_integer::Integer;
 use plist::{Dictionary, Value};
+use rand::rngs::ChaCha8Rng;
+use rand_core::SeedableRng;
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::pkcs8::{EncodePrivateKey, LineEnding, SubjectPublicKeyInfo};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::pkcs8::{DecodePublicKey, EncodePrivateKey, LineEnding, SubjectPublicKeyInfo};
+use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
 use sha2::Sha256;
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::der::asn1::GeneralizedTime;
 use x509_cert::der::referenced::OwnedToRef;
+use x509_cert::der::{Decode, Encode};
 use x509_cert::der::EncodePem;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages, SubjectKeyIdentifier};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use x509_cert::time::{Time, Validity};
+use x509_cert::Certificate;
 
 use crate::diag;
 
@@ -149,9 +179,53 @@ fn build_cert(
         .map_err(|e| format!("certificate pem: {e:?}"))
 }
 
+/// One RSA-2048 key, v0.3.8 search: crypto-primes finds the two
+/// 1024-bit primes (small-factor sieve + Baillie-PSW, crypto-bigint
+/// Montgomery arithmetic — measured ~1.65x faster on the prime
+/// search than num-bigint-dig's gen_prime, whose 21 Miller-Rabin
+/// rounds + Lucas per surviving candidate are the bottleneck under
+/// iSH emulation), then the key is assembled through
+/// RsaPrivateKey::from_components with d = e^-1 mod lcm(p-1, q-1) —
+/// the same d the rsa crate's own generator computes. The RNG is a
+/// ChaCha8 seeded once with 32 OS bytes (ring's SystemRandom, the
+/// same source new_uuid uses), so the whole search runs in-process
+/// instead of paying an emulated getrandom per candidate. Output
+/// shape is unchanged: RSA-2048, e = 65537, two primes, PKCS#8 PEM
+/// via key_pem below.
 fn rsa_key() -> Result<RsaPrivateKey, String> {
-    let mut rng = rsa::rand_core::OsRng;
-    RsaPrivateKey::new(&mut rng, 2048).map_err(|e| format!("rsa keygen: {e:?}"))
+    let sys = ring::rand::SystemRandom::new();
+    let mut seed = [0u8; 32];
+    ring::rand::SecureRandom::fill(&sys, &mut seed)
+        .map_err(|_| "system rng must fill".to_string())?;
+    let mut rng = ChaCha8Rng::from_seed(seed);
+    let (p, q) = loop {
+        let p = crypto_primes::random_prime::<U1024, _>(
+            &mut rng,
+            crypto_primes::Flavor::Any,
+            1024,
+        );
+        let q = crypto_primes::random_prime::<U1024, _>(
+            &mut rng,
+            crypto_primes::Flavor::Any,
+            1024,
+        );
+        if p != q {
+            break (p, q);
+        }
+    };
+    let p = BigUint::from_bytes_le(p.to_le_bytes().as_slice());
+    let q = BigUint::from_bytes_le(q.to_le_bytes().as_slice());
+    let n = &p * &q;
+    let one = BigUint::from(1u32);
+    let lambda = (&p - &one).lcm(&(&q - &one));
+    let e = BigUint::from(65537u32);
+    let d = e
+        .clone()
+        .mod_inverse(&lambda)
+        .and_then(|d| d.to_biguint())
+        .ok_or_else(|| "rsa keygen: e has no inverse mod lcm(p-1, q-1)".to_string())?;
+    RsaPrivateKey::from_components(n, e, d, vec![p, q])
+        .map_err(|e| format!("rsa keygen: from_components: {e:?}"))
 }
 
 fn key_pem(key: &RsaPrivateKey) -> Result<Vec<u8>, String> {
@@ -164,7 +238,7 @@ fn spki_of(key: &RsaPublicKey) -> Result<SubjectPublicKeyInfoOwned, String> {
     SubjectPublicKeyInfo::from_key(key.clone()).map_err(|e| format!("subject public key: {e:?}"))
 }
 
-/// The device public key arrives as GetValue data: a PKCS#1 PEM on
+/// The device public key as fetched over the wire: a PKCS#1 PEM on
 /// the real device (libimobiledevice / idevice both read it as PEM);
 /// fall back to PKCS#1 DER if the PEM parse fails.
 fn device_public_key(data: &[u8]) -> Result<RsaPublicKey, String> {
@@ -175,6 +249,63 @@ fn device_public_key(data: &[u8]) -> Result<RsaPublicKey, String> {
     }
     RsaPublicKey::from_pkcs1_der(data)
         .map_err(|e| format!("DevicePublicKey is neither PKCS#1 PEM nor DER: {e:?}"))
+}
+
+/// Rung 3's source: the device public key out of a pairing record's
+/// DeviceCertificate. Real records (libimobiledevice's included)
+/// carry no standalone DevicePublicKey field — the key lives in the
+/// certificate's SPKI. Returns the key plus the bytes to store in
+/// the new record's DevicePublicKey field (PKCS#1 DER, a form
+/// device_public_key above can re-read).
+fn device_key_from_cert(cert_der: &[u8]) -> Result<(RsaPublicKey, Vec<u8>), String> {
+    let cert = Certificate::from_der(cert_der)
+        .map_err(|e| format!("parse DeviceCertificate: {e:?}"))?;
+    let spki = cert.tbs_certificate.subject_public_key_info.clone();
+    let spki_der = spki
+        .to_der()
+        .map_err(|e| format!("encode DeviceCertificate SPKI: {e:?}"))?;
+    let key = RsaPublicKey::from_public_key_der(&spki_der)
+        .map_err(|e| format!("DeviceCertificate SPKI is not an RSA key: {e:?}"))?;
+    let pkcs1 = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&key)
+        .map_err(|e| format!("encode DevicePublicKey as PKCS#1: {e:?}"))?;
+    Ok((key, pkcs1.as_bytes().to_vec()))
+}
+
+struct KeyMaterial {
+    root_key_pem: Vec<u8>,
+    host_key_pem: Vec<u8>,
+    root_cert_pem: Vec<u8>,
+    host_cert_pem: Vec<u8>,
+    root_key: RsaPrivateKey,
+}
+
+fn generate_keys() -> Result<KeyMaterial, String> {
+    // Root and host keys are independent: search for them in
+    // parallel (two threads), one progress line as each lands.
+    let root_thread = std::thread::spawn(rsa_key);
+    let host_thread = std::thread::spawn(rsa_key);
+    let root_key = root_thread
+        .join()
+        .map_err(|_| "root key generation thread panicked".to_string())??;
+    println!("[pair] root RSA-2048 key ready");
+    let host_key = host_thread
+        .join()
+        .map_err(|_| "host key generation thread panicked".to_string())??;
+    println!("[pair] host RSA-2048 key ready");
+    let root_cert_pem = build_cert(spki_of(&RsaPublicKey::from(&root_key))?, true, false, &root_key)?;
+    let host_cert_pem = build_cert(
+        spki_of(&RsaPublicKey::from(&host_key))?,
+        false,
+        false,
+        &root_key,
+    )?;
+    Ok(KeyMaterial {
+        root_key_pem: key_pem(&root_key)?,
+        host_key_pem: key_pem(&host_key)?,
+        root_cert_pem,
+        host_cert_pem,
+        root_key,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +333,24 @@ fn get_value(io: &mut StdTcpStream, key: &str) -> Result<Option<Value>, String> 
     Ok(resp.get("Value").cloned())
 }
 
+/// Keyless GetValue: no Key, no Domain — the device answers with
+/// its full value table as one dictionary (the read pymobiledevice3
+/// performs in _initialize before it ever names a key).
+fn get_value_table(io: &mut StdTcpStream) -> Result<Dictionary, String> {
+    let req = request_dict(&[("Request", Value::String("GetValue".to_string()))]);
+    diag::std_send_frame(io, &req)?;
+    let resp = diag::std_recv_dict(io)?;
+    if let Some(e) = resp.get("Error") {
+        return Err(format!("keyless GetValue: device replied Error {e:?}"));
+    }
+    match resp.get("Value") {
+        Some(Value::Dictionary(d)) => Ok(d.clone()),
+        other => Err(format!(
+            "keyless GetValue: Value = {other:?}, expected a dictionary"
+        )),
+    }
+}
+
 fn get_string(io: &mut StdTcpStream, key: &str) -> Result<Option<String>, String> {
     match get_value(io, key)? {
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
@@ -209,39 +358,190 @@ fn get_string(io: &mut StdTcpStream, key: &str) -> Result<Option<String>, String
     }
 }
 
-struct KeyMaterial {
-    root_key_pem: Vec<u8>,
-    host_key_pem: Vec<u8>,
-    root_cert_pem: Vec<u8>,
-    host_cert_pem: Vec<u8>,
-    root_key: RsaPrivateKey,
-}
-
-fn generate_keys() -> Result<KeyMaterial, String> {
-    let root_key = rsa_key()?;
-    let host_key = rsa_key()?;
-    let root_cert_pem = build_cert(spki_of(&RsaPublicKey::from(&root_key))?, true, false, &root_key)?;
-    let host_cert_pem = build_cert(
-        spki_of(&RsaPublicKey::from(&host_key))?,
-        false,
-        false,
-        &root_key,
-    )?;
-    Ok(KeyMaterial {
-        root_key_pem: key_pem(&root_key)?,
-        host_key_pem: key_pem(&host_key)?,
-        root_cert_pem,
-        host_cert_pem,
-        root_key,
-    })
+/// Connect and run the QueryType prologue, checking the reply's
+/// Type really names the lockdown service (v0.3.7 discarded the
+/// reply unchecked; a wrong endpoint would have carried the whole
+/// ceremony along with it).
+fn open_checked(addr: IpAddr, port: u16) -> Result<StdTcpStream, (i32, String)> {
+    let mut io = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => return Err((3, format!("connect {addr}:{port}: {e:?}"))),
+    };
+    let _ = io.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = io.set_write_timeout(Some(IO_TIMEOUT));
+    println!("[pair] connect {addr}:{port}: ok");
+    let q = request_dict(&[("Request", Value::String("QueryType".to_string()))]);
+    diag::std_send_frame(&mut io, &q).map_err(|e| (4, e))?;
+    let resp = diag::std_recv_dict(&mut io).map_err(|e| (4, e))?;
+    match resp.get("Type") {
+        Some(Value::String(t)) if t == "com.apple.mobile.lockdown" => Ok(io),
+        other => Err((
+            4,
+            format!("QueryType reply Type = {other:?}, expected \"com.apple.mobile.lockdown\""),
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// The pair run itself. Exit codes: 0 ok, 2 output-file problems,
-// 3 connect, 4 protocol / device refusal, 5 trust-wait timeout,
+// The device-public-key fetch chain (v0.3.8). Every rung prints its
+// own outcome; the first rung that lands a parsable key wins.
+
+struct FetchedKey {
+    key: RsaPublicKey,
+    /// The bytes to store in the new record's DevicePublicKey field.
+    data: Vec<u8>,
+    /// WiFiAddress read inside the rung-4 session, when that rung ran.
+    session_wifi: Option<String>,
+}
+
+/// Rung 4's fetch: GetValue DevicePublicKey (and, tolerantly,
+/// WiFiAddress) inside a TLS session opened with the base record,
+/// reusing diag's proven prod_open ladder.
+fn fetch_key_in_session(
+    addr: IpAddr,
+    port: u16,
+    base: &PairingFile,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let mut session = diag::prod_open(addr, port, base, diag::Phase1Mode::Install)
+        .map_err(|code| format!("base session open failed (ladder exit code {code})"))?;
+    let resp = session.request(&request_dict(&[
+        ("Request", Value::String("GetValue".to_string())),
+        ("Key", Value::String("DevicePublicKey".to_string())),
+    ]))?;
+    if let Some(e) = resp.get("Error") {
+        return Err(format!("device replied Error {e:?}"));
+    }
+    let data = match resp.get("Value") {
+        Some(Value::Data(d)) => d.clone(),
+        other => return Err(format!("Value = {other:?}, expected data")),
+    };
+    let wifi = session
+        .request(&request_dict(&[
+            ("Request", Value::String("GetValue".to_string())),
+            ("Key", Value::String("WiFiAddress".to_string())),
+        ]))
+        .ok()
+        .and_then(|r| match r.get("Value") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+    Ok((data, wifi))
+}
+
+fn fetch_device_key(
+    addr: IpAddr,
+    port: u16,
+    base: Option<&PairingFile>,
+) -> Result<FetchedKey, (i32, String)> {
+    // Rungs 1-2 share one plaintext connection.
+    let mut io = open_checked(addr, port)?;
+
+    // Rung 1: named GetValue (the v0.3.7 path).
+    match get_value(&mut io, "DevicePublicKey") {
+        Ok(Some(Value::Data(d))) => match device_public_key(&d) {
+            Ok(k) => {
+                println!(
+                    "[pair] key fetch rung 1 (named GetValue DevicePublicKey): ok ({} bytes)",
+                    d.len()
+                );
+                return Ok(FetchedKey {
+                    key: k,
+                    data: d,
+                    session_wifi: None,
+                });
+            }
+            Err(e) => println!(
+                "[pair] key fetch rung 1 (named GetValue DevicePublicKey): unparsable key: {e}"
+            ),
+        },
+        Ok(other) => println!(
+            "[pair] key fetch rung 1 (named GetValue DevicePublicKey): no data value (Value = {other:?})"
+        ),
+        Err(e) => println!("[pair] key fetch rung 1 (named GetValue DevicePublicKey): failed: {e}"),
+    }
+
+    // Rung 2: keyless GetValue — pick the key out of the full table.
+    match get_value_table(&mut io) {
+        Ok(table) => match table.get("DevicePublicKey") {
+            Some(Value::Data(d)) => match device_public_key(d) {
+                Ok(k) => {
+                    println!(
+                        "[pair] key fetch rung 2 (keyless GetValue table): ok ({} bytes)",
+                        d.len()
+                    );
+                    return Ok(FetchedKey {
+                        key: k,
+                        data: d.clone(),
+                        session_wifi: None,
+                    });
+                }
+                Err(e) => println!(
+                    "[pair] key fetch rung 2 (keyless GetValue table): unparsable key: {e}"
+                ),
+            },
+            other => println!(
+                "[pair] key fetch rung 2 (keyless GetValue table): no DevicePublicKey data in table (entry = {other:?})"
+            ),
+        },
+        Err(e) => println!("[pair] key fetch rung 2 (keyless GetValue table): failed: {e}"),
+    }
+    drop(io);
+
+    if let Some(base) = base {
+        // Rung 3: the base record's DeviceCertificate carries the
+        // device key in its SPKI — no wire at all.
+        match device_key_from_cert(base.device_certificate.as_ref()) {
+            Ok((k, d)) => {
+                println!(
+                    "[pair] key fetch rung 3 (base file DeviceCertificate SPKI): ok ({} bytes)",
+                    d.len()
+                );
+                return Ok(FetchedKey {
+                    key: k,
+                    data: d,
+                    session_wifi: None,
+                });
+            }
+            Err(e) => println!(
+                "[pair] key fetch rung 3 (base file DeviceCertificate SPKI): failed: {e}"
+            ),
+        }
+
+        // Rung 4: ask again inside a TLS session the base record opens.
+        match fetch_key_in_session(addr, port, base) {
+            Ok((d, wifi)) => match device_public_key(&d) {
+                Ok(k) => {
+                    println!(
+                        "[pair] key fetch rung 4 (in-session GetValue): ok ({} bytes)",
+                        d.len()
+                    );
+                    return Ok(FetchedKey {
+                        key: k,
+                        data: d,
+                        session_wifi: wifi,
+                    });
+                }
+                Err(e) => println!(
+                    "[pair] key fetch rung 4 (in-session GetValue): unparsable key: {e}"
+                ),
+            },
+            Err(e) => println!("[pair] key fetch rung 4 (in-session GetValue): failed: {e}"),
+        }
+    }
+
+    Err((
+        4,
+        "device public key: every fetch rung failed (see the rung lines above)".to_string(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The pair run itself. Exit codes: 0 ok, 2 file problems (existing
+// --out, unreadable --base-pairing, write failure), 3 connect,
+// 4 protocol / device refusal, 5 trust-wait timeout,
 // 6 written file failed the self-verification.
 
-pub(crate) fn run_pair(addr: IpAddr, port: u16, out: &Path) -> i32 {
+pub(crate) fn run_pair(addr: IpAddr, port: u16, out: &Path, base_path: Option<&Path>) -> i32 {
     if out.exists() {
         println!(
             "[pair] FAILED: {} already exists; refusing to overwrite",
@@ -249,6 +549,25 @@ pub(crate) fn run_pair(addr: IpAddr, port: u16, out: &Path) -> i32 {
         );
         return 2;
     }
+    let base = match base_path {
+        Some(p) => match PairingFile::read_from_file(p) {
+            Ok(b) => {
+                println!(
+                    "[pair] base pairing: {} (HostID {}, SystemBUID {})",
+                    p.display(),
+                    b.host_id,
+                    b.system_buid
+                );
+                Some(b)
+            }
+            Err(e) => {
+                println!("[pair] FAILED: base pairing file {}: {e}", p.display());
+                return 2;
+            }
+        },
+        None => None,
+    };
+
     println!("[pair] generating root + host RSA-2048 key material");
     let keys = match generate_keys() {
         Ok(k) => k,
@@ -260,18 +579,24 @@ pub(crate) fn run_pair(addr: IpAddr, port: u16, out: &Path) -> i32 {
     let host_id = new_uuid();
     println!("[pair] HostID {host_id}");
 
-    let mut io = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
-        Ok(s) => s,
-        Err(e) => {
-            println!("[pair] FAILED: connect {addr}:{port}: {e:?}");
-            return 3;
+    let fetched = match fetch_device_key(addr, port, base.as_ref()) {
+        Ok(f) => f,
+        Err((code, msg)) => {
+            println!("[pair] FAILED: {msg}");
+            return code;
         }
     };
-    let _ = io.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = io.set_write_timeout(Some(IO_TIMEOUT));
-    println!("[pair] connect {addr}:{port}: ok");
 
-    match pair_on_connection(&mut io, &keys, &host_id, out) {
+    // The Pair request goes over its own fresh plaintext connection,
+    // whatever rung produced the key.
+    let mut io = match open_checked(addr, port) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            println!("[pair] FAILED: {msg}");
+            return code;
+        }
+    };
+    match pair_on_connection(&mut io, &keys, &host_id, out, &fetched, base.as_ref()) {
         Ok(()) => 0,
         Err((code, msg)) => {
             println!("[pair] FAILED: {msg}");
@@ -285,37 +610,38 @@ fn pair_on_connection(
     keys: &KeyMaterial,
     host_id: &str,
     out: &Path,
+    fetched: &FetchedKey,
+    base: Option<&PairingFile>,
 ) -> Result<(), (i32, String)> {
     let bad = |e: String| (4, e);
 
-    // Prologue: QueryType, the same first packet as the proven
-    // session ladder.
-    let q = request_dict(&[("Request", Value::String("QueryType".to_string()))]);
-    diag::std_send_frame(io, &q).map_err(bad)?;
-    diag::std_recv_dict(io).map_err(bad)?;
-
-    // Fetch the device-side values the record is built from.
-    let device_pub_data = match get_value(io, "DevicePublicKey").map_err(bad)? {
-        Some(Value::Data(d)) => d,
-        other => {
-            return Err(bad(format!(
-                "GetValue DevicePublicKey: Value = {other:?}, expected data"
-            )))
-        }
+    // The record's host-side values. SystemBUID is a host-side
+    // identifier in all three reference stacks (usbmuxd's BUID /
+    // a stored UUID), never a device GetValue: reuse the base
+    // record's, or mint one and store it in the new record.
+    let (system_buid, buid_src) = match base {
+        Some(b) => (b.system_buid.clone(), "from base pairing file"),
+        None => (new_uuid(), "generated (no base file)"),
     };
-    let device_pub = device_public_key(&device_pub_data).map_err(bad)?;
-    let system_buid = match get_string(io, "SystemBUID").map_err(bad)? {
-        Some(s) => s,
-        None => {
-            let s = new_uuid();
-            println!("[pair] device offered no SystemBUID; generated {s}");
-            s
-        }
-    };
-    let wifi_mac = get_string(io, "WiFiAddress").map_err(bad)?.unwrap_or_default();
-    let udid = get_string(io, "UniqueDeviceID").map_err(bad)?;
+    // WiFiAddress: the rung-4 session read wins; then a plaintext
+    // fetch on this connection (after the key, before Pair — the
+    // order libimobiledevice insists on); then the base record's
+    // stored value; else the empty string the parser accepts.
+    let wifi_mac = fetched
+        .session_wifi
+        .clone()
+        .or_else(|| get_string(io, "WiFiAddress").ok().flatten())
+        .or_else(|| {
+            base.map(|b| b.wifi_mac_address.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    // UDID is not fetched before pairing (the project's own 2026-10-12
+    // EiliStore lesson: it draws GetProhibited and the ceremony does
+    // not need it); reuse the base record's or omit the field.
+    let udid = base.and_then(|b| b.udid.clone());
     println!(
-        "[pair] device values: SystemBUID {system_buid}, WiFiMACAddress {}, UDID {}",
+        "[pair] device values: SystemBUID {system_buid} ({buid_src}), WiFiMACAddress {}, UDID {}",
         if wifi_mac.is_empty() { "(none)" } else { &wifi_mac },
         udid.as_deref().unwrap_or("(none)")
     );
@@ -324,7 +650,7 @@ fn pair_on_connection(
     // record (this is the exact dict that gets saved, minus the
     // private keys for the wire copy).
     let device_cert_pem = build_cert(
-        spki_of(&device_pub).map_err(bad)?,
+        spki_of(&fetched.key).map_err(bad)?,
         false,
         true,
         &keys.root_key,
@@ -337,7 +663,7 @@ fn pair_on_connection(
     );
     record.insert(
         "DevicePublicKey".to_string(),
-        Value::Data(device_pub_data.clone()),
+        Value::Data(fetched.data.clone()),
     );
     record.insert(
         "HostCertificate".to_string(),
