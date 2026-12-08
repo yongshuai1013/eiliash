@@ -86,6 +86,12 @@
 //!     acquits 1.2 itself; TLSv1_3 with the same death closes
 //!     the version cell as well.
 //!
+//! v0.3.7: no new section. The cross-device reference run and the
+//! Termux/LAN run closed the transport family too; the only inputs
+//! never yet varied are the client stack and the pairing record.
+//! v0.3.7 adds `pair` (pair.rs) to vary the record; this probe is
+//! the unchanged instrument re-run against the fresh record.
+//!
 //! v0.3.6: the v0.3.5 field run closed the version cell too —
 //! offered 1.3 + 1.2, the device itself picked 1.2 and the
 //! connection died in the same shape. Every protocol-shape cell
@@ -1012,7 +1018,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.6): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.7): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).

@@ -25,6 +25,11 @@
 //! for TLS there too, so they handshake with the lockdown upgrade's
 //! own config (software AES-GCM) before speaking AFC / instproxy.
 //!
+//! `pair` (v0.3.7): mint a brand-new pairing record over the plaintext
+//! lockdown Pair ceremony (pair.rs) — the discriminator for the Phase 2
+//! service-connection deaths: re-running svcprobe against a fresh
+//! record separates "our client stack" from "the record we carried".
+//!
 //! `--log <file>` (v0.1.4) tees all output (stdout + stderr) to a file at
 //! fd level, so a field run can be handed over as one file; `--diag`
 //! without `--log` defaults to ~/eiliash-diag.log.
@@ -38,13 +43,14 @@ use idevice::pairing_file::PairingFile;
 mod diag;
 mod install;
 mod kat;
+mod pair;
 mod svcprobe;
 mod swgcm;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
 
-const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]\n       eiliash install --pairing <file.plist> --ipa <path> [--addr <ip>] [--port <n>] [--log <file>]\n       eiliash kat";
+const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]\n       eiliash install --pairing <file.plist> --ipa <path> [--addr <ip>] [--port <n>] [--log <file>]\n       eiliash pair --out <file.plist> [--addr <ip>] [--port <n>]\n       eiliash kat";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -64,6 +70,9 @@ fn print_help() -> ! {
     println!("eiliash install --pairing <file.plist> --ipa <path> [--addr <ip>] [--port <n>]");
     println!("                install an IPA over the Phase 1 session (AFC upload");
     println!("                into PublicStaging, then installation_proxy Install)");
+    println!("eiliash pair --out <file.plist> [--addr <ip>] [--port <n>]");
+    println!("                mint a brand-new pairing record over the plaintext");
+    println!("                lockdown Pair ceremony and save it (--out must not exist)");
     println!("eiliash kat     crypto known-answer self-test (no network, no pairing)");
     std::process::exit(0);
 }
@@ -433,10 +442,65 @@ async fn run_svcprobe_cmd() -> i32 {
     svcprobe::run_svcprobe(&pairing, addr, port).await
 }
 
+fn parse_pair_args(argv: &[String]) -> (PathBuf, IpAddr, u16) {
+    let mut out: Option<PathBuf> = None;
+    let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
+    let mut port: u16 = 62078;
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            "--addr" => {
+                i += 1;
+                addr = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--port" => {
+                i += 1;
+                port = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--log" => {
+                // Consumed by the tee (scan_log_setting); skip its value.
+                i += 1;
+            }
+            "--help" | "-h" => print_help(),
+            _ => usage(),
+        }
+        i += 1;
+    }
+    (out.unwrap_or_else(|| usage()), addr, port)
+}
+
+async fn run_pair_cmd() -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    let (out, addr, port) = parse_pair_args(&argv);
+    // The pair ceremony is blocking std-io (like the probe ladder);
+    // keep it off the async runtime's worker threads.
+    let res = tokio::task::spawn_blocking(move || pair::run_pair(addr, port, &out)).await;
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            println!("[pair] internal error: blocking task failed: {e:?}");
+            70
+        }
+    }
+}
+
 async fn run_inner() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|s| s.as_str()) == Some("install") {
         return run_install_cmd().await;
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("pair") {
+        return run_pair_cmd().await;
     }
     if argv.get(1).map(|s| s.as_str()) == Some("svcprobe") {
         return run_svcprobe_cmd().await;

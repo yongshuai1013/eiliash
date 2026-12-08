@@ -336,7 +336,7 @@ fn pem_labels(bytes: &[u8]) -> Vec<String> {
 
 /// Runs the pairing self-check; returns "MATCH" / "MISMATCH" /
 /// "UNDETERMINED" for the summary line.
-fn pairing_self_check(pairing: &PairingFile) -> String {
+pub(crate) fn pairing_self_check(pairing: &PairingFile) -> String {
     println!("-- diag phase 0: pairing self-check (public fingerprints only) --");
     let raw = &pairing.host_private_key;
     let labels = pem_labels(raw);
@@ -2322,14 +2322,14 @@ impl io::Write for CountIo {
     }
 }
 
-fn std_send_frame(io: &mut impl io::Write, dict: &Dictionary) -> Result<(), String> {
+pub(crate) fn std_send_frame(io: &mut impl io::Write, dict: &Dictionary) -> Result<(), String> {
     let body = xml_of(dict);
     let mut frame = (body.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&body);
     io.write_all(&frame).map_err(|e| format!("write: {e:?}"))
 }
 
-fn std_recv_dict(io: &mut impl io::Read) -> Result<Dictionary, String> {
+pub(crate) fn std_recv_dict(io: &mut impl io::Read) -> Result<Dictionary, String> {
     let mut hdr = [0u8; 4];
     io.read_exact(&mut hdr).map_err(|e| format!("read header: {e:?}"))?;
     let len = u32::from_be_bytes(hdr);
