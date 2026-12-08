@@ -18,6 +18,12 @@ Same classic-lockdown framing as tests/mock_lockdownd.py, but:
   SYSLOG_PORT with EnableServiceSSL False — the plaintext shape —
   and the listener pushes a few syslog-shaped lines on connect,
   then drains until the client closes,
+- a Pair fake (v0.3.7): GetValue answers DevicePublicKey (the kit
+  device key's PKCS#1 PEM, device-pub.pem), SystemBUID and
+  WiFiAddress; Pair saves the request's DeviceCertificate to
+  paired-device.pem, answers a fixed EscrowBag, and every TLS
+  context (lockdown upgrade + service ports) presents the paired
+  certificate from then on, like the real device does,
 - a minimal AFC server (CFA6LPAA packets, in-memory files): MakeDir /
   FileOpen / Write / FileClose / GetFileInfo, printing the received
   size + sha256 when a file is closed,
@@ -44,7 +50,31 @@ VALUES = {
     "UniqueDeviceID": "00008020-001A2C3E0E91801E",
     "DeviceName": "MockPhone",
     "ProductType": "iPhone9,3",
+    "SystemBUID": "22222222-3333-4444-5555-666666666666",
+    "WiFiAddress": "aa:bb:cc:dd:ee:ff",
 }
+# Set by the Pair handler: once a host pairs, the device presents
+# the host-issued device certificate from the pair record (saved to
+# PAIRED_CERT), not the kit's stock device.pem — mirroring the real
+# device, whose TLS leaf is exactly the paired record's certificate
+# (the property svcprobe's [svc-cert] check verifies).
+PAIRED_CERT = os.path.join(D, "paired-device.pem")
+MOCK_ESCROW_BAG = b"mock-escrow-bag-0123456789abcdef"
+
+
+def device_cert_file():
+    return PAIRED_CERT if os.path.exists(PAIRED_CERT) else f"{D}/device.pem"
+
+
+# Client-certificate verification is CERT_NONE everywhere in this
+# mock, deliberately: a real pair record's host certificate is
+# self-issued (empty subject == empty issuer, signed by the record's
+# root), and Python/OpenSSL chain building rejects that shape with
+# "self-signed certificate" (verify error 18) even when the root is
+# trusted — while the real device, verifying with Apple's stack
+# against the root it stored at pairing time, accepts it. No
+# measurement here depends on mock-side client-cert verification
+# (the identity check that matters, [svc-cert], is client-side).
 AFC_PORT = 43211
 PROXY_PORT = 43212
 SYSLOG_PORT = 43213
@@ -89,17 +119,32 @@ def serve(conn):
             send_plist(conn, {"Type": "com.apple.mobile.lockdown"})
         elif r == "GetValue":
             key = req.get("Key")
-            send_plist(conn, {"Request": "GetValue", "Value": VALUES.get(key, "")})
+            if key == "DevicePublicKey":
+                with open(f"{D}/device-pub.pem", "rb") as f:
+                    send_plist(conn, {"Request": "GetValue", "Value": f.read()})
+            else:
+                send_plist(conn, {"Request": "GetValue", "Value": VALUES.get(key, "")})
+        elif r == "Pair":
+            rec = req.get("PairRecord", {})
+            dev_cert = rec.get("DeviceCertificate")
+            if dev_cert:
+                with open(PAIRED_CERT, "wb") as f:
+                    f.write(dev_cert)
+            print(
+                f"mock: Pair accepted (HostID={rec.get('HostID')},"
+                f" device cert saved: {bool(dev_cert)})",
+                flush=True,
+            )
+            send_plist(conn, {"EscrowBag": MOCK_ESCROW_BAG})
         elif r == "StartSession":
             send_plist(conn, {"SessionID": "MOCK-SESSION-ID", "EnableSessionSSL": True})
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(f"{D}/device.pem", f"{D}/device-key.pem")
-            ctx.verify_mode = ssl.CERT_OPTIONAL
-            ctx.load_verify_locations(cafile=f"{D}/root.pem")
+            ctx.load_cert_chain(device_cert_file(), f"{D}/device-key.pem")
+            ctx.verify_mode = ssl.CERT_NONE
             ctx.maximum_version = ssl.TLSVersion.TLSv1_2
             conn = ctx.wrap_socket(conn, server_side=True)
             tls = True
-            print("mock: TLS up, client cert presented:", bool(conn.getpeercert()), flush=True)
+            print("mock: TLS up, client cert presented:", bool(conn.getpeercert(binary_form=True)), flush=True)
         elif r == "StartService":
             svc = req.get("Service")
             if svc in SERVICE_PORTS:
@@ -229,16 +274,16 @@ def serve_afc(conn, state):
 
 def service_ctx():
     """TLS context for the Phase 2 service ports: same device cert
-    and shape as the lockdown upgrade (client cert optional) — the
+    and shape as the lockdown upgrade (client cert not verified —
+    see the CERT_NONE note at the top) — the
     real device's services present the device identity. No version
     cap since v0.3.5: the tls-k measurement offers TLS 1.3 + 1.2
     and must be able to negotiate 1.3 here (the lockdown upgrade
     context keeps its 1.2 cap — the session path is tls-j by
     design, and nothing else uses this context)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(f"{D}/device.pem", f"{D}/device-key.pem")
-    ctx.verify_mode = ssl.CERT_OPTIONAL
-    ctx.load_verify_locations(cafile=f"{D}/root.pem")
+    ctx.load_cert_chain(device_cert_file(), f"{D}/device-key.pem")
+    ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -254,10 +299,16 @@ def listen_loop(port, handler, name, ctx=None):
         def run(c=conn):
             try:
                 if ctx is not None:
-                    c = ctx.wrap_socket(c, server_side=True)
+                    # ctx may be a factory (the service ports pass
+                    # service_ctx itself) so each connection rebuilds
+                    # it and picks up a paired device cert saved after
+                    # startup.
+                    c = (ctx() if callable(ctx) else ctx).wrap_socket(
+                        c, server_side=True
+                    )
                     print(
                         f"mock: {name} connection tls=True, client cert presented:"
-                        f" {bool(c.getpeercert())}",
+                        f" {bool(c.getpeercert(binary_form=True))}",
                         flush=True,
                     )
                 handler(c)
@@ -309,14 +360,13 @@ def serve_syslog(conn):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 62078
     state = AfcState()
-    ctx = service_ctx()
     threading.Thread(
         target=listen_loop,
-        args=(AFC_PORT, lambda c: serve_afc(c, state), "afc", ctx),
+        args=(AFC_PORT, lambda c: serve_afc(c, state), "afc", service_ctx),
         daemon=True,
     ).start()
     threading.Thread(
-        target=listen_loop, args=(PROXY_PORT, serve_proxy, "proxy", ctx), daemon=True
+        target=listen_loop, args=(PROXY_PORT, serve_proxy, "proxy", service_ctx), daemon=True
     ).start()
     threading.Thread(
         target=listen_loop, args=(SYSLOG_PORT, serve_syslog, "syslog"), daemon=True
