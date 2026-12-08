@@ -21,8 +21,8 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.10`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,533,516 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.10/eiliash
+- 版本：`v0.1.11`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,533,708 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.11/eiliash
 - SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
 
 ## 手動跑法（指令可直接貼）
