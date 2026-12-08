@@ -4,9 +4,9 @@
 # 用法：sh install.sh
 set -eu
 
-VERSION="v0.3.8"
+VERSION="v0.3.9"
 URL="https://raw.githubusercontent.com/yongshuai1013/eiliash/${VERSION}/eiliash"
-SHA256="4723e5773686b442124ab64361120417989df6b94ad3d72d7affeccb6a8bf0e8"
+SHA256="1fade2705ded48a3ea69b230f1a771e7ee9380c644b31079b0499aeea308efc5"
 DEST="${HOME}/eiliash"
 TMP="${DEST}.download"
 
