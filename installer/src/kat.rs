@@ -9,7 +9,7 @@
 //! field run names the guilty primitive (or clears computation as a
 //! whole). No network, no pairing file, no arguments.
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
 use ring::digest::{digest, SHA256, SHA384};
 use ring::{agreement, hmac};
 
@@ -74,6 +74,21 @@ fn test_aead(s: &mut Score) {
             Ok(()) => s.check(name, &buf, want),
             Err(_) => s.fail(name, "seal errored"),
         }
+    }
+}
+
+fn test_chacha(s: &mut Score) {
+    // v0.1.10 (TLS-DESK §10): the escape-route primitive. Fixed key
+    // 00..1f, fixed nonce, 16 zero bytes in, no AAD; expected
+    // output produced by OpenSSL (Node crypto) on the build host.
+    let key_bytes: Vec<u8> = (0u8..32).collect();
+    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("key"));
+    let mut buf = vec![0u8; 16];
+    let nonce: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0];
+    match key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut buf) {
+        Ok(()) => s.check("chacha20-poly1305 seal", &buf,
+            "224f51f3401bd9e12fde276fb8631dedc61852382607ad650a0d29727db32f22"),
+        Err(_) => s.fail("chacha20-poly1305 seal", "seal errored"),
     }
 }
 
@@ -210,6 +225,7 @@ pub fn run() -> i32 {
     let mut s = Score { passed: 0, total: 0 };
     test_hashes(&mut s);
     test_aead(&mut s);
+    test_chacha(&mut s);
     test_ecdh(&mut s);
     test_ecdsa(&mut s);
     test_prf(&mut s);

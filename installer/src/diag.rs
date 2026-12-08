@@ -442,14 +442,15 @@ struct Variant {
     no_sni: bool,
     minimal: bool,
     cv_sha256: bool,
+    chacha_only: bool,
 }
 
 const VARIANTS: [Variant; 5] = [
-    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false },
-    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false },
-    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false },
-    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false },
-    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false },
+    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
+    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
+    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
+    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false, chacha_only: false },
+    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false, chacha_only: false },
 ];
 
 /// tls-h's variant (TLS-DESK §8): baseline in every field;
@@ -464,6 +465,24 @@ const VARIANT_TLS_H: Variant = Variant {
     no_sni: false,
     minimal: false,
     cv_sha256: true,
+    chacha_only: false,
+};
+
+/// tls-i's variant (TLS-DESK §10): the KAT field run convicted
+/// AES-GCM inside iSH (both seals garbage; every other primitive
+/// correct). build_config tells it apart solely by `chacha_only`:
+/// the provider keeps only ChaCha20-Poly1305 suites, whose ring
+/// implementation is software and never touches the AES path.
+/// Kept out of VARIANTS; runs hand-driven like tls-g/h.
+const VARIANT_TLS_I: Variant = Variant {
+    tag: "tls-i",
+    desc: "switch (i): ChaCha20-Poly1305 suites only (AES convicted by KAT)",
+    tls12_only: false,
+    with_root: false,
+    no_sni: false,
+    minimal: false,
+    cv_sha256: false,
+    chacha_only: true,
 };
 
 // v0.1.7 (TLS-DESK §8): forcing the CertificateVerify scheme.
@@ -590,6 +609,19 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
         config.resumption = rustls::client::Resumption::disabled();
         config.dangerous().set_certificate_verifier(Arc::new(NoVerify));
         return Ok(config);
+    } else if v.chacha_only {
+        // v0.1.10 (TLS-DESK §10): only ChaCha20-Poly1305 suites
+        // survive — one per protocol version — so whichever
+        // version is negotiated, the AEAD is software ChaCha and
+        // the broken AES hardware path is never touched.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![
+            rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ];
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| format!("chacha provider versions: {e:?}"))?
     } else if v.tls12_only {
         rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
     } else {
@@ -2225,7 +2257,7 @@ fn manual_attempt(
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 7 (TLS-DESK §9) ==");
+    println!("== eiliash probe --diag: measurement mode round 8 (TLS-DESK §10) ==");
     println!("diag: target {}:{}", args.addr, args.port);
     let port = args.port;
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
@@ -2301,7 +2333,7 @@ pub async fn run(args: &Args) -> i32 {
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight; h = single-write flight, CV forced to RSA_PKCS1_SHA256) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight; h = single-write flight, CV forced to RSA_PKCS1_SHA256; i = single-write flight, ChaCha20-Poly1305 suites only) --");
     println!("[bench] {}", rsa_sign_bench(&pairing));
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
@@ -2422,6 +2454,33 @@ pub async fn run(args: &Args) -> i32 {
         println!("[tls-h io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
         print_flight_analysis("tls-h", &hs_bytes, hs_dropped);
         results.push(format!("tls-h={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
+    // tls-i: hand-driven blocking io, tls-g's exact shape (flight
+    // in one write, sent bytes captured) with exactly one variable
+    // changed — the provider offers only ChaCha20-Poly1305 cipher
+    // suites, routing around the AES path the KAT convicted inside
+    // iSH (TLS-DESK §10).
+    {
+        let addr = args.addr;
+        let pairing_i = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_i, 0, true, "tls-i", &VARIANT_TLS_I)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: {msg}"),
+            Err(e) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-i io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-i io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-i", &hs_bytes, hs_dropped);
+        results.push(format!("tls-i={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     println!(
         "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
