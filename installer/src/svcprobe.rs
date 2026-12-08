@@ -112,6 +112,12 @@
 //! signposts past the device-values line. This probe is still
 //! the unchanged instrument.
 //!
+//! v0.3.11: no new section. pair's device certificate, when a
+//! base record is present, is the base certificate's TBS bytes
+//! re-signed with the new root through ring instead of the
+//! build_cert assembly that faulted twice on the device (see
+//! pair.rs). This probe is still the unchanged instrument.
+//!
 //! v0.3.6: the v0.3.5 field run closed the version cell too —
 //! offered 1.3 + 1.2, the device itself picked 1.2 and the
 //! connection died in the same shape. Every protocol-shape cell
@@ -1038,7 +1044,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.10): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.11): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).

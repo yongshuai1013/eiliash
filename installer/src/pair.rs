@@ -68,6 +68,26 @@
 //! (1): SHA-1 of the BIT STRING contents), one hardware-dispatched
 //! path fewer. Signposts after the device-values line are permanent
 //! so a future crash in this stretch names its step.
+//!
+//! v0.3.11: the v0.3.10 field run died at the same spot — the
+//! signposts localized it inside build_cert for the device
+//! certificate, past "building device certificate" and before
+//! "built"; the SKID fix did not cure it, so the whole assembly
+//! stretch (x509-cert builder + rsa-crate signing) stands
+//! suspected and is bypassed, not bisected (option B, user's
+//! call). When a base record is present, the new device
+//! certificate is the base certificate's TBS bytes verbatim —
+//! issuer/subject empty DN, serial 0, the same device key, and
+//! BC/KU/SKID all live inside the TBS and were verified equal
+//! to what build_cert produces — re-signed with the fresh root
+//! key through ring (RSA_PKCS1_SHA256 over
+//! RsaKeyPair::from_pkcs8, the Phase 1 field-proven signing
+//! family). The result differs from a from-scratch build only
+//! in the signature value (and the inherited validity window).
+//! Any template failure aborts the pair; there is no silent
+//! fallback to build_cert, so a field verdict never mixes the
+//! two constructions. Without a base file the assembled path
+//! runs as before.
 
 use std::net::{IpAddr, TcpStream as StdTcpStream};
 use std::path::Path;
@@ -271,6 +291,148 @@ fn device_key_from_cert(cert_der: &[u8]) -> Result<(RsaPublicKey, Vec<u8>), Stri
     let pkcs1 = rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&key)
         .map_err(|e| format!("encode DevicePublicKey as PKCS#1: {e:?}"))?;
     Ok((key, pkcs1.as_bytes().to_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.11: the template device certificate (base TBS + ring re-sign).
+// Only reached with a base record; see the module doc.
+
+/// One DER TLV header at `off`: (tag, header length, content length).
+fn der_tlv(buf: &[u8], off: usize) -> Result<(u8, usize, usize), String> {
+    if off + 2 > buf.len() {
+        return Err("DER: truncated TLV header".to_string());
+    }
+    let tag = buf[off];
+    let b0 = buf[off + 1];
+    if b0 & 0x80 == 0 {
+        return Ok((tag, 2, b0 as usize));
+    }
+    let n = (b0 & 0x7f) as usize;
+    if n == 0 || n > 4 || off + 2 + n > buf.len() {
+        return Err("DER: bad long-form length".to_string());
+    }
+    let mut len = 0usize;
+    for i in 0..n {
+        len = (len << 8) | buf[off + 2 + i] as usize;
+    }
+    Ok((tag, 2 + n, len))
+}
+
+fn der_push_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x100 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len < 0x1_0000 {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    } else {
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+}
+
+/// PEM (64-column base64, LF) — the encoding build_cert's output
+/// and libimobiledevice's records both use.
+fn pem_encode_certificate(der: &[u8]) -> Vec<u8> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut enc = String::with_capacity((der.len() + 2) / 3 * 4);
+    for chunk in der.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        enc.push(B64[(n >> 18) as usize & 63] as char);
+        enc.push(B64[(n >> 12) as usize & 63] as char);
+        enc.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        enc.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in enc.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("base64 is ascii"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out.into_bytes()
+}
+
+/// A validity time as the raw ASCII the DER carries
+/// (UTCTime YYMMDDHHMMSSZ / GeneralizedTime YYYYMMDDHHMMSSZ).
+fn time_ascii(t: &Time) -> Result<String, String> {
+    let der = t
+        .to_der()
+        .map_err(|e| format!("validity time encode: {e:?}"))?;
+    let (_, hlen, clen) = der_tlv(&der, 0)?;
+    if hlen + clen > der.len() {
+        return Err("validity time: truncated".to_string());
+    }
+    Ok(String::from_utf8_lossy(&der[hlen..hlen + clen]).into_owned())
+}
+
+/// The template device certificate: the base certificate's TBS
+/// bytes verbatim (sliced out of the DER, never re-encoded),
+/// re-signed with the fresh root key through ring, reassembled
+/// as SEQUENCE { tbs, sha256WithRSAEncryption algId, BIT STRING
+/// signature } and PEM-encoded like build_cert's output.
+fn device_cert_from_template(
+    base: &PairingFile,
+    root_key: &RsaPrivateKey,
+) -> Result<Vec<u8>, String> {
+    let cert_der = base.device_certificate.as_ref();
+    let (tag, outer_hlen, outer_clen) = der_tlv(cert_der, 0)?;
+    if tag != 0x30 || outer_hlen + outer_clen > cert_der.len() {
+        return Err("base DeviceCertificate: not a well-formed DER SEQUENCE".to_string());
+    }
+    let (ttag, tbs_hlen, tbs_clen) = der_tlv(cert_der, outer_hlen)?;
+    if ttag != 0x30 || outer_hlen + tbs_hlen + tbs_clen > cert_der.len() {
+        return Err("base DeviceCertificate: TBS is not a well-formed SEQUENCE".to_string());
+    }
+    let tbs = &cert_der[outer_hlen..outer_hlen + tbs_hlen + tbs_clen];
+    let parsed = Certificate::from_der(cert_der)
+        .map_err(|e| format!("base DeviceCertificate parse: {e:?}"))?;
+    let nb = time_ascii(&parsed.tbs_certificate.validity.not_before)?;
+    let na = time_ascii(&parsed.tbs_certificate.validity.not_after)?;
+
+    let pkcs8 = root_key
+        .to_pkcs8_der()
+        .map_err(|e| format!("root key PKCS#8: {e:?}"))?;
+    let signer = ring::signature::RsaKeyPair::from_pkcs8(pkcs8.as_bytes())
+        .map_err(|e| format!("ring root key: {e:?}"))?;
+    let rng = ring::rand::SystemRandom::new();
+    let mut sig = vec![0u8; signer.public().modulus_len()];
+    signer
+        .sign(&ring::signature::RSA_PKCS1_SHA256, &rng, tbs, &mut sig)
+        .map_err(|e| format!("ring sign device TBS: {e:?}"))?;
+    println!(
+        "[pair] device certificate: template TBS from base ({} bytes, validity {nb}..{na}), re-signed with new root",
+        tbs.len()
+    );
+
+    const ALG_ID: &[u8] = &[
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+    ];
+    let mut body = Vec::with_capacity(tbs.len() + ALG_ID.len() + sig.len() + 8);
+    body.extend_from_slice(tbs);
+    body.extend_from_slice(ALG_ID);
+    body.push(0x03);
+    der_push_len(&mut body, sig.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(&sig);
+    let mut der = vec![0x30];
+    der_push_len(&mut der, body.len());
+    der.extend_from_slice(&body);
+    Ok(pem_encode_certificate(&der))
 }
 
 struct KeyMaterial {
@@ -648,19 +810,32 @@ fn pair_on_connection(
         udid.as_deref().unwrap_or("(none)")
     );
 
-    // Sign the device certificate with the root key and assemble the
-    // record (this is the exact dict that gets saved, minus the
-    // private keys for the wire copy). The signposts in this stretch
+    // Produce the device certificate (template re-sign with a
+    // base record, assembled from scratch without one — see the
+    // module doc) and assemble the record (this is the exact dict
+    // that gets saved, minus the private keys for the wire copy).
+    // The signposts in this stretch
     // are permanent: the v0.3.9 field run died somewhere in it with
     // no marker past "device values" (v0.3.10 post-mortem).
     println!("[pair] building device certificate");
-    let device_cert_pem = build_cert(
-        spki_of(&fetched.key).map_err(bad)?,
-        false,
-        true,
-        &keys.root_key,
-    )
-    .map_err(bad)?;
+    let device_cert_pem = match base {
+        // v0.3.11 template path: the base certificate's TBS
+        // re-signed with the new root (module doc). A failure
+        // here aborts the pair — no silent fallback to the
+        // assembled path, so a field verdict never mixes the
+        // two constructions.
+        Some(b) => device_cert_from_template(b, &keys.root_key).map_err(bad)?,
+        None => {
+            println!("[pair] device certificate: assembled (no base file)");
+            build_cert(
+                spki_of(&fetched.key).map_err(bad)?,
+                false,
+                true,
+                &keys.root_key,
+            )
+            .map_err(bad)?
+        }
+    };
     println!(
         "[pair] device certificate built ({} bytes)",
         device_cert_pem.len()
