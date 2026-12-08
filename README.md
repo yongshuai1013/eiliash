@@ -5,9 +5,11 @@ plist）＋ LocalDevVPN 回環 10.7.0.1:62078 ＋ StartSession /
 StartService。架構案頭見 `OWN-DESK.md`。
 
 期一做的事：讀經典配對檔 → 經 LocalDevVPN 回環連本機 lockdownd
-（10.7.0.1:62078）→ StartSession（同連線升 TLS）→
-StartService(com.apple.mobile.installation_proxy) 拿到埠。
+（10.7.0.1:62078）→ StartSession（同連線升 TLS）→ TLS 內再
+StartSession 拿到 SessionID。
 四格逐格印行，死在哪格就停在哪格、結束碼對版（見文末）。
+v0.2.0 起正式 probe 的 TLS 走自寫軟體 AES-GCM（ring 的 AES 硬體
+路徑在 iSH 內算錯、裝置又只認 AES 套件，詳 TLS-DESK §10/§11）。
 
 ## 一鍵安裝（在 iSH 裡）
 
@@ -21,9 +23,9 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.12`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,559,180 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.12/eiliash
-- SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
+- 版本：`v0.2.0`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,508,876 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.2.0/eiliash
+- SHA-256：`ef7dd4b35dee7ba8c253e59750463df4f5eaba0a9ae78345dce0ec461c8f4102`
 
 ## 手動跑法（指令可直接貼）
 
@@ -37,17 +39,14 @@ chmod +x eiliash
 ./eiliash probe --pairing ~/pairing.plist
 ```
 
-全過時的輸出長這樣（後三行是裝置自報，用來對版）：
+全過時的輸出長這樣：
 
 ```
 [1/4] pairing file: ok (HostID ..., SystemBUID ..., UDID ...)
 [2/4] connect 10.7.0.1:62078: ok
-[3/4] StartSession: ok (session live, connection now TLS)
-       UniqueDeviceID = ...
-       ProductVersion = 15.8.8
-       DeviceName = ...
-[4/4] StartService(com.apple.mobile.installation_proxy): PORT <數字> (EnableServiceSSL: true)
-PHASE1 OK: pairing -> connect -> StartSession(TLS) -> StartService port <數字>
+[3/4] StartSession: ok; TLS upgrade (software AES-GCM): ok (negotiated version Some(TLSv1_2), cipher Some(TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384))
+[4/4] StartSession (over TLS): SessionID = <SessionID>
+PHASE1 OK: pairing -> connect -> StartSession -> TLS (software AES-GCM) -> StartSession; SessionID <SessionID>
 ```
 
 ## 量測模式（v0.1.2 起；v0.1.3 二輪；v0.1.4 三輪；v0.1.5 四輪；v0.1.6 五輪；v0.1.7 六輪；v0.1.8 七輪）
@@ -142,7 +141,7 @@ RSA 簽名），期望值由 OpenSSL 產出；無網路、無配對檔，
 - 2 ＝ 配對檔讀不到／格式不對（第 1 格）
 - 3 ＝ 連不到 62078（第 2 格；先查 LocalDevVPN 與 Wi-Fi）
 - 4 ＝ StartSession 或 TLS 升級失敗（第 3 格）
-- 5 ＝ StartService 沒給埠（第 4 格）
+- 5 ＝ TLS 內 StartSession 失敗（第 4 格）
 - 6 ＝ 僅 --diag：明文段全過、TLS 基線形失敗
 - 64 ＝ 用法錯誤
 
