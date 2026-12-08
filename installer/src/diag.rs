@@ -2381,6 +2381,33 @@ pub async fn run(args: &Args) -> i32 {
         }
         results.push(format!("tls-e={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
+    // tls-i: hand-driven blocking io, tls-g's exact shape (flight
+    // in one write, sent bytes captured) with exactly one variable
+    // changed — the provider offers only ChaCha20-Poly1305 cipher
+    // suites, routing around the AES path the KAT convicted inside
+    // iSH (TLS-DESK §10).
+    {
+        let addr = args.addr;
+        let pairing_i = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_i, 0, true, "tls-i", &VARIANT_TLS_I)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: {msg}"),
+            Err(e) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-i io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-i io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-i", &hs_bytes, hs_dropped);
+        results.push(format!("tls-i={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
     // tls-f: hand-driven blocking io, baseline config, client flight
     // held back 2000 ms after the server flight (TLS-DESK §7).
     {
@@ -2454,33 +2481,6 @@ pub async fn run(args: &Args) -> i32 {
         println!("[tls-h io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
         print_flight_analysis("tls-h", &hs_bytes, hs_dropped);
         results.push(format!("tls-h={}", if r.is_ok() { "OK" } else { "FAILED" }));
-    }
-    // tls-i: hand-driven blocking io, tls-g's exact shape (flight
-    // in one write, sent bytes captured) with exactly one variable
-    // changed — the provider offers only ChaCha20-Poly1305 cipher
-    // suites, routing around the AES path the KAT convicted inside
-    // iSH (TLS-DESK §10).
-    {
-        let addr = args.addr;
-        let pairing_i = pairing.clone();
-        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_i, 0, true, "tls-i", &VARIANT_TLS_I)).await {
-                Ok(v) => v,
-                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
-            };
-        match &r {
-            Ok(msg) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: {msg}"),
-            Err(e) => println!("[tls-i] manual io, ChaCha20-Poly1305 suites only, flight in one write: FAILED: {e}"),
-        }
-        for ev in &events {
-            println!("[tls-i io] {ev}");
-        }
-        for t in &timing {
-            println!("{t}");
-        }
-        println!("[tls-i io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
-        print_flight_analysis("tls-i", &hs_bytes, hs_dropped);
-        results.push(format!("tls-i={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     println!(
         "DIAG SUMMARY: selfcheck={selfcheck}, idevice-path={a_str}, plaintext=ok, padwrite={pad}, {}",
