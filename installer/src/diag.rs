@@ -2516,6 +2516,16 @@ impl ProdSession {
         let ssl = matches!(resp.get("EnableServiceSSL"), Some(Value::Boolean(true)));
         Ok((port, ssl))
     }
+
+    /// Measurement accessor (v0.3.3, svcprobe's [svc-cert]): the
+    /// peer leaf certificate this session's TLS handshake presented,
+    /// as DER bytes. Read-only — no wire behavior, no output.
+    pub(crate) fn peer_leaf_der(&self) -> Option<Vec<u8>> {
+        self.conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|leaf| leaf.as_ref().to_vec())
+    }
 }
 
 pub(crate) fn prod_open(
