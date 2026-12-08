@@ -79,11 +79,12 @@ def serve(conn):
 
 
 def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 62078
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 62078))
+    srv.bind(("127.0.0.1", port))
     srv.listen(5)
-    print("mock: listening on 127.0.0.1:62078", flush=True)
+    print(f"mock: listening on 127.0.0.1:{port}", flush=True)
     while True:
         conn, _ = srv.accept()
         try:
