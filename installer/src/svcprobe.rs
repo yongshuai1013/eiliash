@@ -85,10 +85,38 @@
 //!     version is printed: TLSv1_3 with a device status reply
 //!     acquits 1.2 itself; TLSv1_3 with the same death closes
 //!     the version cell as well.
+//!
+//! v0.3.6: the v0.3.5 field run closed the version cell too —
+//! offered 1.3 + 1.2, the device itself picked 1.2 and the
+//! connection died in the same shape. Every protocol-shape cell
+//! is now closed; what has never been measured is TIME. This
+//! project has a hard field datum (v0.1.5): inside iSH, time
+//! dilates — a programmed 2 s wait took ~60 s of wall clock.
+//! Every service section so far reached its first packet through
+//! tokio + the async AfcClient, while the one connection class
+//! that lives — the session — is driven on the blocking stack
+//! (diag::prod_open). New hypothesis: a StartService-spawned
+//! daemon enforces a first-packet deadline, and our wall-clock
+//! gap between handshake completion and the first AFC byte on
+//! the wire (async machinery on an emulated CPU) overruns it;
+//! lockdownd proper has no such deadline, so the session lives.
+//! One new section, built to make that gap as small as this
+//! stack can make it — and to print it:
+//!   [svc-afc-fast] — a fresh AFC connection on the BLOCKING
+//!     stack (std TcpStream + a hand-driven rustls
+//!     ClientConnection, build_config(pairing, &VARIANT_TLS_J),
+//!     the session's exact config), the get_file_info packet
+//!     fully prebuilt BEFORE the TCP connect, written in the
+//!     very next call after the handshake completes, with
+//!     Instant stamps t0..t4 (connect start / TCP up / handshake
+//!     done / first packet out / first read back) printed in
+//!     relative milliseconds. The reply is parsed by hand in
+//!     idevice's AfcClient shapes; a live reply is followed by a
+//!     hand-built mk_dir (packet_num 1) on the same connection.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, TcpStream as StdTcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use idevice::afc::AfcClient;
 use idevice::pairing_file::PairingFile;
@@ -119,6 +147,14 @@ const SYSLOG_READ_MAX: usize = 4096;
 /// so a healthy device answers with an Error dict — the reply
 /// itself is the measurement, nothing can actually install.
 const PROBE_MISSING_PATH: &str = "PublicStaging/__svcprobe_missing__.ipa";
+/// [svc-afc-fast]: per-read/write timeout on the blocking socket
+/// (diag's blocking paths use the same 10 s).
+const FAST_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// AFC opcodes (idevice afc/opcode.rs), for the hand-built
+/// [svc-afc-fast] packets and its reply parser.
+const AFC_OP_STATUS: u64 = 0x01;
+const AFC_OP_MAKE_DIR: u64 = 0x09;
+const AFC_OP_GET_FILE_INFO: u64 = 0x0a;
 
 /// A service connection plus, when the device asked for SSL, the
 /// negotiated TLS parameters of that connection (the measurement
@@ -549,6 +585,342 @@ async fn afc13_probe(
     Ok(session)
 }
 
+/// [svc-afc-fast] packet builder: byte-identical to what
+/// idevice's AfcClient sends for a path-only operation (send_op,
+/// and mk_dir's open-coded twin): a 40-byte header — magic
+/// "CFA6LPAA", entire_len, header_payload_len, packet_num,
+/// operation, all u64 LE — with the path bytes as the header
+/// payload and no payload, so entire_len == header_payload_len.
+fn afc_build_packet(packet_num: u64, operation: u64, path: &str) -> Vec<u8> {
+    let header_len = 40u64 + path.len() as u64;
+    let mut pkt = Vec::with_capacity(header_len as usize);
+    pkt.extend_from_slice(b"CFA6LPAA");
+    pkt.extend_from_slice(&header_len.to_le_bytes());
+    pkt.extend_from_slice(&header_len.to_le_bytes());
+    pkt.extend_from_slice(&packet_num.to_le_bytes());
+    pkt.extend_from_slice(&operation.to_le_bytes());
+    pkt.extend_from_slice(path.as_bytes());
+    pkt
+}
+
+/// One AFC reply packet, read by hand in AfcPacket::read's shape.
+struct AfcReply {
+    operation: u64,
+    packet_num: u64,
+    header_payload: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+fn afc_read_reply(io: &mut (impl std::io::Read + std::io::Write)) -> Result<AfcReply, String> {
+    let mut hdr = [0u8; 40];
+    io.read_exact(&mut hdr).map_err(|e| format!("read header: {e}"))?;
+    if &hdr[..8] != b"CFA6LPAA" {
+        return Err(format!("bad magic: {:02x?}", &hdr[..8]));
+    }
+    let u64le = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+    let entire_len = u64le(&hdr[8..16]);
+    let header_payload_len = u64le(&hdr[16..24]);
+    let packet_num = u64le(&hdr[24..32]);
+    let operation = u64le(&hdr[32..40]);
+    if header_payload_len < 40 || entire_len < header_payload_len || entire_len > 16 * 1024 * 1024 {
+        return Err(format!(
+            "implausible lengths: entire_len = {entire_len}, header_payload_len = {header_payload_len}"
+        ));
+    }
+    let mut header_payload = vec![0u8; (header_payload_len - 40) as usize];
+    io.read_exact(&mut header_payload)
+        .map_err(|e| format!("read header payload: {e}"))?;
+    let mut payload = vec![0u8; (entire_len - header_payload_len) as usize];
+    io.read_exact(&mut payload)
+        .map_err(|e| format!("read payload: {e}"))?;
+    Ok(AfcReply {
+        operation,
+        packet_num,
+        header_payload,
+        payload,
+    })
+}
+
+/// AFC status code names, idevice's AfcError discriminants.
+fn afc_status_name(code: u64) -> &'static str {
+    match code {
+        0 => "Success",
+        1 => "UnknownError",
+        2 => "OpHeaderInvalid",
+        3 => "NoResources",
+        4 => "ReadError",
+        5 => "WriteError",
+        6 => "UnknownPacketType",
+        7 => "InvalidArg",
+        8 => "ObjectNotFound",
+        9 => "ObjectIsDir",
+        10 => "PermDenied",
+        11 => "ServiceNotConnected",
+        12 => "OpTimeout",
+        13 => "TooMuchData",
+        14 => "EndOfData",
+        15 => "OpNotSupported",
+        16 => "ObjectExists",
+        17 => "ObjectBusy",
+        18 => "NoSpaceLeft",
+        19 => "OpWouldBlock",
+        20 => "IoError",
+        21 => "OpInterrupted",
+        22 => "OpInProgress",
+        23 => "InternalError",
+        30 => "MuxError",
+        31 => "NoMem",
+        32 => "NotEnoughData",
+        33 => "DirNotEmpty",
+        _ => "UnknownCode",
+    }
+}
+
+/// Print one [svc-afc-fast] reply in idevice's reading
+/// (AfcClient::read + get_file_info_raw): a Status packet
+/// carries the device status code in its header payload; a
+/// GetFileInfo reply carries the key/value attributes in its
+/// payload. Either shape is a device answer — the connection
+/// carried a full round-trip.
+fn afc_fast_verdict(what: &str, reply: &AfcReply) {
+    if reply.operation == AFC_OP_STATUS {
+        if reply.header_payload.len() >= 8 {
+            let code = u64::from_le_bytes(reply.header_payload[..8].try_into().unwrap());
+            println!(
+                "[svc-afc-fast] {what} -> device status reply: code {code} ({})",
+                afc_status_name(code)
+            );
+        } else {
+            println!(
+                "[svc-afc-fast] {what} -> device status reply with a short header payload ({} bytes)",
+                reply.header_payload.len()
+            );
+        }
+    } else if reply.operation == AFC_OP_GET_FILE_INFO {
+        let (mut size, mut blocks, mut ifmt) = (None, None, None);
+        let strs: Vec<&[u8]> = reply
+            .payload
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for pair in strs.as_chunks::<2>().0 {
+            let (k, v) = (
+                String::from_utf8_lossy(pair[0]).into_owned(),
+                String::from_utf8_lossy(pair[1]).into_owned(),
+            );
+            match k.as_str() {
+                "st_size" => size = Some(v),
+                "st_blocks" => blocks = Some(v),
+                "st_ifmt" => ifmt = Some(v),
+                _ => {}
+            }
+        }
+        println!(
+            "[svc-afc-fast] {what} -> device file-info reply: st_size = {}, st_blocks = {}, st_ifmt = {}",
+            size.as_deref().unwrap_or("?"),
+            blocks.as_deref().unwrap_or("?"),
+            ifmt.as_deref().unwrap_or("?")
+        );
+    } else {
+        println!(
+            "[svc-afc-fast] {what} -> device reply: operation {}, packet_num {}, header_payload {} bytes, payload {} bytes",
+            reply.operation,
+            reply.packet_num,
+            reply.header_payload.len(),
+            reply.payload.len()
+        );
+    }
+}
+
+/// Drive a blocking rustls ClientConnection to handshake
+/// completion over a std TcpStream — write_tls / read_tls /
+/// process_new_packets by hand, the session path's shape
+/// (diag::prod_open drives its upgrade the same way).
+fn afc_fast_handshake(
+    conn: &mut rustls::ClientConnection,
+    sock: &mut StdTcpStream,
+) -> Result<(), String> {
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            conn.write_tls(&mut *sock)
+                .map_err(|e| format!("write_tls: {e:?}"))?;
+        }
+        if conn.is_handshaking() {
+            if !conn.wants_read() {
+                return Err("handshake stalled: wants neither read nor write".to_string());
+            }
+            let n = conn
+                .read_tls(&mut *sock)
+                .map_err(|e| format!("read_tls: {e:?}"))?;
+            if n == 0 {
+                return Err("EOF during handshake".to_string());
+            }
+            conn.process_new_packets()
+                .map_err(|e| format!("process_new_packets: {e:?}"))?;
+        }
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut *sock)
+            .map_err(|e| format!("write_tls (post-handshake): {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// The timed [svc-afc-fast] exchange on an already-connected
+/// blocking stream: the prebuilt packet goes out in the first
+/// call after the handshake (t3), one reply is read back (t4).
+/// A live reply is followed by a hand-built mk_dir
+/// (packet_num 1) on the same connection.
+fn afc_fast_run(io: &mut (impl std::io::Read + std::io::Write), pkt: &[u8], t0: Instant, t2: Duration) {
+    match io.write_all(pkt).and_then(|()| io.flush()) {
+        Ok(()) => {
+            let t3 = t0.elapsed();
+            println!(
+                "[svc-afc-fast] t3 (+{} ms): first packet written ({} bytes); handshake->write gap {} ms",
+                t3.as_millis(),
+                pkt.len(),
+                (t3 - t2).as_millis()
+            );
+        }
+        Err(e) => {
+            println!(
+                "[svc-afc-fast] t3 (+{} ms): first packet write FAILED: {e}",
+                t0.elapsed().as_millis()
+            );
+            return;
+        }
+    }
+    let reply = match afc_read_reply(io) {
+        Ok(r) => {
+            println!(
+                "[svc-afc-fast] t4 (+{} ms): first reply read (operation {}, packet_num {})",
+                t0.elapsed().as_millis(),
+                r.operation,
+                r.packet_num
+            );
+            r
+        }
+        Err(e) => {
+            println!(
+                "[svc-afc-fast] t4 (+{} ms): first read FAILED: {e}",
+                t0.elapsed().as_millis()
+            );
+            println!("[svc-afc-fast] connection dead after the first packet");
+            return;
+        }
+    };
+    afc_fast_verdict("get_file_info(\"PublicStaging\")", &reply);
+    let pkt2 = afc_build_packet(1, AFC_OP_MAKE_DIR, "PublicStaging");
+    match io.write_all(&pkt2).and_then(|()| io.flush()) {
+        Ok(()) => {}
+        Err(e) => {
+            println!("[svc-afc-fast] mk_dir(\"PublicStaging\") write FAILED: {e}");
+            return;
+        }
+    }
+    match afc_read_reply(io) {
+        Ok(r) => afc_fast_verdict("mk_dir(\"PublicStaging\")", &r),
+        Err(e) => println!("[svc-afc-fast] mk_dir(\"PublicStaging\") read FAILED: {e}"),
+    }
+}
+
+/// [svc-afc-fast] (v0.3.6): the deadline measurement. Everything
+/// that can be prepared ahead of time is — the first packet is
+/// fully built, and the TLS config + ClientConnection object are
+/// constructed — BEFORE t0 starts the clock on the connect, so
+/// the printed handshake->write gap is the wire path alone, on
+/// the blocking stack the session connection lives on. No tokio,
+/// no AfcClient.
+async fn afc_fast_probe(
+    session: ProdSession,
+    pairing: &PairingFile,
+    addr: IpAddr,
+) -> Result<ProdSession, i32> {
+    let (session, res) = svc_start_service(session, AFC_SERVICE).await?;
+    let (port, ssl) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[svc-afc-fast] StartService {AFC_SERVICE}: FAILED: {e}");
+            return Ok(session);
+        }
+    };
+    println!(
+        "[svc-afc-fast] StartService {AFC_SERVICE}: ok (port {port}, {})",
+        if ssl { "TLS" } else { "plaintext" }
+    );
+    let pkt = afc_build_packet(0, AFC_OP_GET_FILE_INFO, "PublicStaging");
+    println!(
+        "[svc-afc-fast] first packet prebuilt before connect: get_file_info(\"PublicStaging\"), {} bytes, packet_num 0",
+        pkt.len()
+    );
+    // The TLS stack is also built before the clock starts.
+    let mut tls_conn: Option<rustls::ClientConnection> = None;
+    if ssl {
+        let config = match build_config(pairing, &VARIANT_TLS_J) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                println!("[svc-afc-fast] TLS config: FAILED: {e}");
+                return Ok(session);
+            }
+        };
+        let server_name = match rustls::pki_types::ServerName::try_from("Device") {
+            Ok(n) => n,
+            Err(e) => {
+                println!("[svc-afc-fast] server name: FAILED: {e:?}");
+                return Ok(session);
+            }
+        };
+        match rustls::ClientConnection::new(config, server_name) {
+            Ok(c) => tls_conn = Some(c),
+            Err(e) => {
+                println!("[svc-afc-fast] client connection: FAILED: {e:?}");
+                return Ok(session);
+            }
+        }
+    }
+    let t0 = Instant::now();
+    println!("[svc-afc-fast] t0 (+0 ms): connect start");
+    let mut sock = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => {
+            println!(
+                "[svc-afc-fast] t1 (+{} ms): TCP connect FAILED: {e}",
+                t0.elapsed().as_millis()
+            );
+            return Ok(session);
+        }
+    };
+    let t1 = t0.elapsed();
+    println!("[svc-afc-fast] t1 (+{} ms): TCP connected", t1.as_millis());
+    let _ = sock.set_read_timeout(Some(FAST_IO_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(FAST_IO_TIMEOUT));
+    if let Some(mut conn) = tls_conn {
+        if let Err(e) = afc_fast_handshake(&mut conn, &mut sock) {
+            println!(
+                "[svc-afc-fast] t2 (+{} ms): TLS handshake FAILED: {e}",
+                t0.elapsed().as_millis()
+            );
+            return Ok(session);
+        }
+        let t2 = t0.elapsed();
+        println!(
+            "[svc-afc-fast] t2 (+{} ms): TLS handshake complete (version {:?}, cipher {:?})",
+            t2.as_millis(),
+            conn.protocol_version(),
+            conn.negotiated_cipher_suite()
+        );
+        let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+        afc_fast_run(&mut stream, &pkt, t0, t2);
+    } else {
+        println!(
+            "[svc-afc-fast] t2 (+{} ms): plaintext service (no TLS handshake)",
+            t1.as_millis()
+        );
+        afc_fast_run(&mut sock, &pkt, t0, t1);
+    }
+    Ok(session)
+}
+
 /// [svc-syslog]: com.apple.syslog_relay pushes its stream without
 /// being asked, so one timed read is the whole measurement: bytes
 /// arriving means a service connection carried application data
@@ -640,7 +1012,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.5): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.6): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).
@@ -676,6 +1048,10 @@ pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16)
         Err(code) => return code,
     };
     let session = match afc13_probe(session, pairing, addr).await {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let session = match afc_fast_probe(session, pairing, addr).await {
         Ok(s) => s,
         Err(code) => return code,
     };
