@@ -177,7 +177,7 @@ async fn afc_upload(
     }
 }
 
-async fn send_dict<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn send_dict<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     dict: &Dictionary,
 ) -> Result<(), String> {
@@ -198,7 +198,7 @@ async fn send_dict<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn recv_dict<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn recv_dict<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<Dictionary, String> {
     let mut hdr = [0u8; 4];

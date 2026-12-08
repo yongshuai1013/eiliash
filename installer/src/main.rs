@@ -38,6 +38,7 @@ use idevice::pairing_file::PairingFile;
 mod diag;
 mod install;
 mod kat;
+mod svcprobe;
 mod swgcm;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
@@ -379,10 +380,66 @@ async fn run_install_cmd() -> i32 {
     install::run_install(&pairing, addr, port, &ipa_path).await
 }
 
+fn parse_svcprobe_args(argv: &[String]) -> (PathBuf, IpAddr, u16) {
+    let mut pairing: Option<PathBuf> = None;
+    let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
+    let mut port: u16 = 62078;
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--pairing" => {
+                i += 1;
+                pairing = Some(PathBuf::from(argv.get(i).unwrap_or_else(|| usage())));
+            }
+            "--addr" => {
+                i += 1;
+                addr = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--port" => {
+                i += 1;
+                port = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--log" => {
+                // Consumed by the tee (scan_log_setting); skip its value.
+                i += 1;
+            }
+            "--help" | "-h" => print_help(),
+            _ => usage(),
+        }
+        i += 1;
+    }
+    (pairing.unwrap_or_else(|| usage()), addr, port)
+}
+
+async fn run_svcprobe_cmd() -> i32 {
+    let argv: Vec<String> = std::env::args().collect();
+    let (pairing_path, addr, port) = parse_svcprobe_args(&argv);
+    let pairing = match PairingFile::read_from_file(&pairing_path) {
+        Ok(p) => p,
+        Err(e) => {
+            println!(
+                "[svcprobe] session: FAILED: pairing file {}: {e}",
+                pairing_path.display()
+            );
+            return 2;
+        }
+    };
+    svcprobe::run_svcprobe(&pairing, addr, port).await
+}
+
 async fn run_inner() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|s| s.as_str()) == Some("install") {
         return run_install_cmd().await;
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("svcprobe") {
+        return run_svcprobe_cmd().await;
     }
     let args = parse_args();
     if args.diag {
