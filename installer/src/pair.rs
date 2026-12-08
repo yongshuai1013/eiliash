@@ -50,6 +50,24 @@
 //! the field is omitted). Key generation: v0.3.8's faster
 //! search is reverted in v0.3.9 — see rsa_key() for the SIGILL
 //! post-mortem.
+//!
+//! v0.3.10: the v0.3.9 field run got one step further and died with
+//! a Segmentation fault immediately after the "device values" line
+//! — inside build_cert for the device certificate, at the program's
+//! first-ever Sha1 call (the SubjectKeyIdentifier hash).
+//! x509-cert's SubjectKeyIdentifier::try_from hashes with the sha1
+//! crate, whose x86 backend is chosen by a runtime cpufeatures
+//! probe and runs SHA-NI intrinsics; iSH's CPUID advertises the SHA
+//! extension while its emulator's SHA1 instruction forms are broken
+//! (the same lying-CPUID trap as the AVX2 SIGILL and the AES
+//! miscompute, in a third costume). The root and host cert builds
+//! survived because they never compute a SKID. Fix: the SKID is now
+//! hashed locally with the sha1 crate pinned to its software
+//! backend (Cargo.toml: force-soft) and the extension value is
+//! constructed directly — byte-identical output (RFC 5280 method
+//! (1): SHA-1 of the BIT STRING contents), one hardware-dispatched
+//! path fewer. Signposts after the device-values line are permanent
+//! so a future crash in this stretch names its step.
 
 use std::net::{IpAddr, TcpStream as StdTcpStream};
 use std::path::Path;
@@ -125,10 +143,20 @@ fn build_cert(
     signer: &RsaPrivateKey,
 ) -> Result<Vec<u8>, String> {
     let skid = if with_skid {
-        Some(
-            SubjectKeyIdentifier::try_from(subject_spki.owned_to_ref())
+        // RFC 5280 method (1): SHA-1 of the BIT STRING contents.
+        // NOT SubjectKeyIdentifier::try_from — that hashes inside
+        // x509-cert with the sha1 crate's CPUID-dispatched SHA-NI
+        // backend, which faults under iSH (v0.3.10 post-mortem in
+        // the module doc). The digest here comes from the same
+        // crate pinned to its software backend (force-soft), and
+        // the extension value is the identical 20-byte octet string.
+        use sha1::Digest as _;
+        let spki_ref = subject_spki.owned_to_ref();
+        let digest = sha1::Sha1::digest(spki_ref.subject_public_key.raw_bytes());
+        Some(SubjectKeyIdentifier(
+            x509_cert::der::asn1::OctetString::new(digest.to_vec())
                 .map_err(|e| format!("subject key id: {e:?}"))?,
-        )
+        ))
     } else {
         None
     };
@@ -622,7 +650,10 @@ fn pair_on_connection(
 
     // Sign the device certificate with the root key and assemble the
     // record (this is the exact dict that gets saved, minus the
-    // private keys for the wire copy).
+    // private keys for the wire copy). The signposts in this stretch
+    // are permanent: the v0.3.9 field run died somewhere in it with
+    // no marker past "device values" (v0.3.10 post-mortem).
+    println!("[pair] building device certificate");
     let device_cert_pem = build_cert(
         spki_of(&fetched.key).map_err(bad)?,
         false,
@@ -630,6 +661,10 @@ fn pair_on_connection(
         &keys.root_key,
     )
     .map_err(bad)?;
+    println!(
+        "[pair] device certificate built ({} bytes)",
+        device_cert_pem.len()
+    );
     let mut record = Dictionary::new();
     record.insert(
         "DeviceCertificate".to_string(),
@@ -665,6 +700,11 @@ fn pair_on_connection(
         ("ProtocolVersion", Value::String("2".to_string())),
         ("PairingOptions", Value::Dictionary(options)),
     ]);
+    let mut rec_buf: Vec<u8> = Vec::new();
+    plist::to_writer_binary(&mut rec_buf, &Value::Dictionary(record.clone()))
+        .map_err(|e| bad(format!("serialize pair record: {e:?}")))?;
+    println!("[pair] pair record assembled ({} bytes)", rec_buf.len());
+    println!("[pair] sending Pair");
 
     // Send Pair; waiting states re-send until the deadline.
     let escrow_bag: Vec<u8> = {

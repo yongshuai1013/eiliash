@@ -105,6 +105,13 @@
 //! pair.rs rsa_key()). The fallback key-fetch chain is unchanged.
 //! This probe is still the unchanged instrument.
 //!
+//! v0.3.10: no new section. pair's device-certificate SKID is
+//! hashed with a software-pinned SHA-1 instead of x509-cert's
+//! TryFrom (whose sha1 backend is CPUID-dispatched SHA-NI and
+//! faulted under iSH; see pair.rs), and pair grew permanent
+//! signposts past the device-values line. This probe is still
+//! the unchanged instrument.
+//!
 //! v0.3.6: the v0.3.5 field run closed the version cell too —
 //! offered 1.3 + 1.2, the device itself picked 1.2 and the
 //! connection died in the same shape. Every protocol-shape cell
@@ -1031,7 +1038,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.9): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.10): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-afc-fast] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).
