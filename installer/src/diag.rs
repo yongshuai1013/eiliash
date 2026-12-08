@@ -505,6 +505,28 @@ pub(crate) const VARIANT_TLS_J: Variant = Variant {
     swgcm: true,
 };
 
+/// tls-jc's variant (v0.3.4, svcprobe [svc-afc-chain]): tls-j's
+/// twin in every field except `with_root` — the client chain is
+/// leaf + root instead of leaf only. The v0.3.3 field run left a
+/// single unmeasured identity input on service connections: the
+/// session connection carries plaintext-era pairing context the
+/// device can cross-check, while a service daemon may need the
+/// full chain to match the connection against the pairing record
+/// — and drop the connection silently after the handshake when it
+/// cannot. Kept out of VARIANTS; only svcprobe's chain section
+/// builds a config from it.
+pub(crate) const VARIANT_TLS_JC: Variant = Variant {
+    tag: "tls-jc",
+    desc: "switch (jc): tls-j + client chain = leaf + root (svcprobe chain section only)",
+    tls12_only: false,
+    with_root: true,
+    no_sni: false,
+    minimal: false,
+    cv_sha256: false,
+    chacha_only: false,
+    swgcm: true,
+};
+
 // v0.1.7 (TLS-DESK §8): forcing the CertificateVerify scheme.
 // rustls picks the CV scheme by asking the client-auth signing
 // key to choose from the server's CertificateRequest list; the

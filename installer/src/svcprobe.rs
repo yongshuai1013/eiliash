@@ -53,6 +53,22 @@
 //!   [svc-syslog] — com.apple.syslog_relay, a service the device
 //!     may offer in plaintext: separates "TLS service connections
 //!     die" from "all service connections die".
+//!
+//! v0.3.4: the v0.3.3 field run closed the other three cells —
+//! the peer is the real device ([svc-cert] match: true), the
+//! delay changed nothing ([svc-afc-delay] died during the sleep,
+//! FIN already waiting), and on this device even syslog_relay is
+//! a TLS service and died unread ([svc-syslog]) — while the
+//! session connection stayed alive throughout. One identity
+//! input remains unmeasured: build_config is shared verbatim
+//! between the session upgrade and the service connections, and
+//! its client chain is leaf-only. The session connection carries
+//! plaintext-era pairing context the device can cross-check; a
+//! service daemon may need the full leaf+root chain to match the
+//! connection against the pairing record. One new section:
+//!   [svc-afc-chain] — a fresh AFC connection whose handshake
+//!     uses VARIANT_TLS_JC (tls-j in every field except
+//!     with_root), then the usual first exchange, no delay.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -66,7 +82,9 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::diag::{build_config, prod_open, Phase1Mode, ProdSession, VARIANT_TLS_J};
+use crate::diag::{
+    build_config, prod_open, Phase1Mode, ProdSession, Variant, VARIANT_TLS_J, VARIANT_TLS_JC,
+};
 use crate::install::{recv_dict, send_dict};
 
 const AFC_SERVICE: &str = "com.apple.afc";
@@ -107,14 +125,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// connect_service's measurable twin: same TcpStream connect, same
-/// build_config(pairing, &VARIANT_TLS_J) handshake, same "Device"
-/// server name — only the reporting differs (the negotiated
-/// version/cipher are read off the TlsStream before it is boxed).
+/// build_config handshake, same "Device" server name — only the
+/// reporting differs (the negotiated version/cipher are read off
+/// the TlsStream before it is boxed). Every section passes
+/// &VARIANT_TLS_J (install's exact config) except [svc-afc-chain],
+/// which passes &VARIANT_TLS_JC — the one-variable contrast is the
+/// point of that section.
 async fn connect_service_measured(
     pairing: &PairingFile,
     addr: IpAddr,
     port: u16,
     ssl: bool,
+    variant: &Variant,
 ) -> Result<ServiceConn, String> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((addr, port)))
         .await
@@ -127,7 +149,7 @@ async fn connect_service_measured(
             peer_leaf_sha256: None,
         });
     }
-    let config = build_config(pairing, &VARIANT_TLS_J).map_err(|e| format!("TLS config: {e}"))?;
+    let config = build_config(pairing, variant).map_err(|e| format!("TLS config: {e}"))?;
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = rustls::pki_types::ServerName::try_from("Device")
         .map_err(|e| format!("server name: {e:?}"))?;
@@ -206,7 +228,7 @@ async fn afc_probe(
         "[svc-afc] StartService {AFC_SERVICE}: ok (port {port}, {})",
         if ssl { "TLS" } else { "plaintext" }
     );
-    let conn = match connect_service_measured(pairing, addr, port, ssl).await {
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_J).await {
         Ok(c) => c,
         Err(e) => {
             println!("[svc-afc] connect: FAILED: {e}");
@@ -292,7 +314,7 @@ async fn proxy_probe(
         "[svc-proxy] StartService {INSTPROXY_SERVICE}: ok (port {port}, {})",
         if ssl { "TLS" } else { "plaintext" }
     );
-    let conn = match connect_service_measured(pairing, addr, port, ssl).await {
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_J).await {
         Ok(c) => c,
         Err(e) => {
             println!("[svc-proxy] connect: FAILED: {e}");
@@ -351,7 +373,7 @@ async fn afc_delay_probe(
         "[svc-afc-delay] StartService {AFC_SERVICE}: ok (port {port}, {})",
         if ssl { "TLS" } else { "plaintext" }
     );
-    let conn = match connect_service_measured(pairing, addr, port, ssl).await {
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_J).await {
         Ok(c) => c,
         Err(e) => {
             println!("[svc-afc-delay] connect: FAILED: {e}");
@@ -382,6 +404,70 @@ async fn afc_delay_probe(
     Ok(session)
 }
 
+/// [svc-afc-chain] (v0.3.4): a third, fresh AFC connection whose
+/// handshake presents the full client chain — leaf + root —
+/// instead of the leaf alone. VARIANT_TLS_JC differs from tls-j
+/// in the single field `with_root`; provider, suites, SNI and
+/// verifier are unchanged, and there is no delay: if the chain
+/// shape is the input the service daemons were missing, the
+/// first exchange is answered like the mock's; if the death
+/// repeats verbatim, the chain cell is closed too.
+async fn afc_chain_probe(
+    session: ProdSession,
+    pairing: &PairingFile,
+    addr: IpAddr,
+) -> Result<ProdSession, i32> {
+    let (session, res) = svc_start_service(session, AFC_SERVICE).await?;
+    let (port, ssl) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[svc-afc-chain] StartService {AFC_SERVICE}: FAILED: {e}");
+            return Ok(session);
+        }
+    };
+    println!(
+        "[svc-afc-chain] StartService {AFC_SERVICE}: ok (port {port}, {})",
+        if ssl { "TLS" } else { "plaintext" }
+    );
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_JC).await {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[svc-afc-chain] connect: FAILED: {e}");
+            return Ok(session);
+        }
+    };
+    if let Some(n) = &conn.negotiated {
+        println!("[svc-afc-chain] service TLS negotiated: {n}");
+    }
+    println!(
+        "[svc-afc-chain] client chain: leaf+root (variant tls-jc, with_root=true; all other fields = tls-j)"
+    );
+    let idev = Idevice::new(conn.stream, "eiliash");
+    let mut afc = AfcClient::new(idev);
+    let alive = match afc.get_file_info("PublicStaging").await {
+        Ok(info) => {
+            println!(
+                "[svc-afc-chain] get_file_info(\"PublicStaging\") -> Ok(size = {}, blocks = {}, st_ifmt = {})",
+                info.size, info.blocks, info.st_ifmt
+            );
+            true
+        }
+        Err(e) => {
+            println!("[svc-afc-chain] get_file_info(\"PublicStaging\") -> Err({e:?})");
+            !afc_transport_dead(&e)
+        }
+    };
+    if !alive {
+        println!("[svc-afc-chain] connection dead after get_file_info; mk_dir skipped");
+        return Ok(session);
+    }
+    match afc.mk_dir("PublicStaging").await {
+        Ok(()) => println!("[svc-afc-chain] mk_dir(\"PublicStaging\") -> Ok"),
+        Err(e) => println!("[svc-afc-chain] mk_dir(\"PublicStaging\") -> Err({e:?})"),
+    }
+    Ok(session)
+}
+
 /// [svc-syslog]: com.apple.syslog_relay pushes its stream without
 /// being asked, so one timed read is the whole measurement: bytes
 /// arriving means a service connection carried application data
@@ -406,7 +492,7 @@ async fn syslog_probe(
         "[svc-syslog] StartService {SYSLOG_SERVICE}: ok (port {port}, {})",
         if ssl { "TLS" } else { "plaintext" }
     );
-    let conn = match connect_service_measured(pairing, addr, port, ssl).await {
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_J).await {
         Ok(c) => c,
         Err(e) => {
             println!("[svc-syslog] connect: FAILED: {e}");
@@ -473,7 +559,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.3): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.4): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).
@@ -501,6 +587,10 @@ pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16)
         Err(code) => return code,
     };
     let session = match afc_delay_probe(session, pairing, addr).await {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let session = match afc_chain_probe(session, pairing, addr).await {
         Ok(s) => s,
         Err(code) => return code,
     };
