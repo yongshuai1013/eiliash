@@ -59,7 +59,7 @@ use tokio::time::timeout;
 
 use crate::Args;
 
-const PORT: u16 = 62078;
+// Target port comes from Args (--port, default 62078) since v0.1.8.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1594,7 +1594,7 @@ impl Conn {
 }
 
 async fn manual_segment(args: &Args, pairing: &PairingFile, verbose: bool) -> Result<Conn, Death> {
-    let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((args.addr, PORT))).await {
+    let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((args.addr, args.port))).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return Err(Death {
@@ -1617,7 +1617,7 @@ async fn manual_segment(args: &Args, pairing: &PairingFile, verbose: bool) -> Re
         reads: 0,
         verbose,
     };
-    println!("[seg] connect {}:{}: ok at +{} ms", args.addr, PORT, conn.ms());
+    println!("[seg] connect {}:{}: ok at +{} ms", args.addr, args.port, conn.ms());
 
     let mut q = Dictionary::new();
     q.insert("Label".to_string(), Value::String("eiliash".to_string()));
@@ -1681,7 +1681,7 @@ async fn manual_segment(args: &Args, pairing: &PairingFile, verbose: bool) -> Re
 
 async fn pad_probe(args: &Args) -> String {
     println!("-- diag phase B2: padded-write probe (own connection, ~2.3 KB QueryType) --");
-    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((args.addr, PORT))).await {
+    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((args.addr, args.port))).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             println!("[pad] connect FAILED: kind={:?} ({e:?})", e.kind());
@@ -1838,10 +1838,10 @@ fn std_recv_dict(io: &mut CountIo) -> Result<Dictionary, String> {
     }
 }
 
-fn blocking_attempt(addr: std::net::IpAddr, pairing: &PairingFile) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize) {
+fn blocking_attempt(addr: std::net::IpAddr, port: u16, pairing: &PairingFile) -> (Result<String, String>, Vec<String>, usize, usize, Vec<u8>, usize) {
     let mut events: Vec<String> = Vec::new();
     let fail = |events: Vec<String>, msg: String| (Err(msg), events, 0, 0, Vec::new(), 0);
-    let sock = match StdTcpStream::connect_timeout(&(addr, PORT).into(), CONNECT_TIMEOUT) {
+    let sock = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => return fail(events, format!("connect: {e:?}")),
     };
@@ -1989,6 +1989,7 @@ fn sent_flight_line(bytes: &[u8]) -> String {
 
 fn manual_attempt(
     addr: std::net::IpAddr,
+    port: u16,
     pairing: &PairingFile,
     delay_ms: u64,
     coalesce: bool,
@@ -2000,7 +2001,7 @@ fn manual_attempt(
     let fail = |events: Vec<String>, timing: Vec<String>, msg: String| {
         (Err(msg), events, 0, 0, Vec::new(), 0, timing)
     };
-    let sock = match StdTcpStream::connect_timeout(&(addr, PORT).into(), CONNECT_TIMEOUT) {
+    let sock = match StdTcpStream::connect_timeout(&(addr, port).into(), CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => return fail(events, timing, format!("connect: {e:?}")),
     };
@@ -2224,7 +2225,9 @@ fn manual_attempt(
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 6 (TLS-DESK §8) ==");
+    println!("== eiliash probe --diag: measurement mode round 7 (TLS-DESK §9) ==");
+    println!("diag: target {}:{}", args.addr, args.port);
+    let port = args.port;
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
 
     let pairing = match PairingFile::read_from_file(&args.pairing) {
@@ -2328,7 +2331,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_e = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped) =
-            match tokio::task::spawn_blocking(move || blocking_attempt(addr, &pairing_e)).await {
+            match tokio::task::spawn_blocking(move || blocking_attempt(addr, port, &pairing_e)).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0),
             };
@@ -2352,7 +2355,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_f = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_f, 2000, false, "tls-f", &VARIANTS[0])).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_f, 2000, false, "tls-f", &VARIANTS[0])).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };
@@ -2376,7 +2379,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_g = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_g, 0, true, "tls-g", &VARIANTS[0])).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_g, 0, true, "tls-g", &VARIANTS[0])).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };
@@ -2402,7 +2405,7 @@ pub async fn run(args: &Args) -> i32 {
         let addr = args.addr;
         let pairing_h = pairing.clone();
         let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
-            match tokio::task::spawn_blocking(move || manual_attempt(addr, &pairing_h, 0, true, "tls-h", &VARIANT_TLS_H)).await {
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_h, 0, true, "tls-h", &VARIANT_TLS_H)).await {
                 Ok(v) => v,
                 Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
             };

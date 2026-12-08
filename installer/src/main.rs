@@ -30,7 +30,7 @@ const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
-const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--service <name>] [--diag] [--log <file>]";
+const USAGE: &str = "usage: eiliash probe --pairing <file.plist> [--addr <ip>] [--port <n>] [--service <name>] [--diag] [--log <file>]";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -44,6 +44,8 @@ fn print_help() -> ! {
     println!("                output to a log file (default ~/eiliash-diag.log)");
     println!("  --log <file>  also write all output (stdout + stderr, byte-identical");
     println!("                to the terminal) to <file>, for handing a run over");
+    println!("  --port <n>    diag-mode target port (default 62078); the plain");
+    println!("                probe always uses 62078 (idevice's provider)");
     println!("  --help        this text");
     std::process::exit(0);
 }
@@ -51,6 +53,7 @@ fn print_help() -> ! {
 pub(crate) struct Args {
     pairing: PathBuf,
     addr: IpAddr,
+    port: u16,
     service: String,
     diag: bool,
     // Recorded for completeness; the tee itself is installed from the
@@ -66,6 +69,7 @@ fn parse_args() -> Args {
     }
     let mut pairing: Option<PathBuf> = None;
     let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
+    let mut port: u16 = 62078;
     let mut service = DEFAULT_SERVICE.to_string();
     let mut diag = false;
     let mut log: Option<PathBuf> = None;
@@ -79,6 +83,13 @@ fn parse_args() -> Args {
             "--addr" => {
                 i += 1;
                 addr = argv
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--port" => {
+                i += 1;
+                port = argv
                     .get(i)
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage());
@@ -102,6 +113,7 @@ fn parse_args() -> Args {
     Args {
         pairing: pairing.unwrap_or_else(|| usage()),
         addr,
+        port,
         service,
         diag,
         log,
