@@ -21,8 +21,8 @@ App 放進 iSH 並改名 `pairing.plist`。
 
 ## 二進制
 
-- 版本：`v0.1.11`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,533,708 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
-- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.11/eiliash
+- 版本：`v0.1.12`；二進制即倉庫根目錄的 `eiliash` 檔（i686 musl 全靜態、非 PIE，3,559,180 bytes；iSH 只能跑 32 位 x86，見 OWN-DESK 勘誤）
+- 直鏈：https://raw.githubusercontent.com/yongshuai1013/eiliash/v0.1.12/eiliash
 - SHA-256：`4fd9298f29feeaeb1109c3bf92b4764b3782e72f6df46a5fd7efcd2a6d952d10`
 
 ## 手動跑法（指令可直接貼）
@@ -123,8 +123,15 @@ diag 各連線的目標埠可改（預設 62078 不變；一般 probe
 Finished 才回 bad_record_mac。tls-i 繞開 AES 硬體路；
 kat 同版加第十項 chacha20-poly1305 seal 自檢。
 
+第九輪（v0.1.12）加 tls-j：與 tls-g 同形，provider 只留兩套
+RSA AES-GCM（0xc030／0xc02f），但 AEAD 換成自寫的純軟體
+AES-GCM（src/swgcm.rs）。起因：真裝置不收 ChaCha（hello 階
+段即關門），而 ring 的 AES 硬體路徑在 iSH 內被 KAT 定罪——
+裝置只認 AES，就讓 AES 改走軟體算。kat 同版加四項 sw 自檢
+（雙零向量、AAD 向量、open 往返）。
+
 另有獨立子命令 `./eiliash kat`（v0.1.9，非量測輪次）：
-crypto 已知答案自檢十項（SHA-256/384、HMAC、AES-GCM、
+crypto 已知答案自檢十四項（SHA-256/384、HMAC、AES-GCM、
 P-256 ECDH 一致性＋ECDSA 驗證、TLS1.2 PRF-SHA384、
 RSA 簽名），期望值由 OpenSSL 產出；無網路、無配對檔，
 專為分離「執行環境內密碼學計算」與其他嫌疑（TLS-DESK §9）。
