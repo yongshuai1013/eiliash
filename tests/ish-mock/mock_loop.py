@@ -24,6 +24,14 @@ Same classic-lockdown framing as tests/mock_lockdownd.py, but:
   paired-device.pem, answers a fixed EscrowBag, and every TLS
   context (lockdown upgrade + service ports) presents the paired
   certificate from then on, like the real device does,
+- pair key-fetch modes (v0.3.8), selected by the MOCK_PAIR_MODE
+  environment variable, for exercising pair's fallback chain:
+  "default" answers the named DevicePublicKey GetValue as before;
+  "prohibit-named" answers it with GetProhibited (the v0.3.7 field
+  failure) while the keyless full-table GetValue still carries the
+  key; "prohibit-all" withholds the key from both plaintext reads
+  but still answers it inside a TLS session. A keyless GetValue
+  (no Key) returns the full value table in every mode,
 - a minimal AFC server (CFA6LPAA packets, in-memory files): MakeDir /
   FileOpen / Write / FileClose / GetFileInfo, printing the received
   size + sha256 when a file is closed,
@@ -60,6 +68,8 @@ VALUES = {
 # (the property svcprobe's [svc-cert] check verifies).
 PAIRED_CERT = os.path.join(D, "paired-device.pem")
 MOCK_ESCROW_BAG = b"mock-escrow-bag-0123456789abcdef"
+# v0.3.8: how the DevicePublicKey reads behave (see the header).
+PAIR_MODE = os.environ.get("MOCK_PAIR_MODE", "default")
 
 
 def device_cert_file():
@@ -119,9 +129,23 @@ def serve(conn):
             send_plist(conn, {"Type": "com.apple.mobile.lockdown"})
         elif r == "GetValue":
             key = req.get("Key")
-            if key == "DevicePublicKey":
-                with open(f"{D}/device-pub.pem", "rb") as f:
-                    send_plist(conn, {"Request": "GetValue", "Value": f.read()})
+            if key is None:
+                # Keyless GetValue: the full value table as one dict.
+                # prohibit-all withholds the device key from it too.
+                table = dict(VALUES)
+                if PAIR_MODE != "prohibit-all":
+                    with open(f"{D}/device-pub.pem", "rb") as f:
+                        table["DevicePublicKey"] = f.read()
+                send_plist(conn, {"Request": "GetValue", "Value": table})
+            elif key == "DevicePublicKey":
+                if PAIR_MODE in ("prohibit-named", "prohibit-all") and not tls:
+                    # The v0.3.7 field failure, on plaintext only:
+                    # inside a TLS session the key is still served,
+                    # which is what pair's rung 4 banks on.
+                    send_plist(conn, {"Error": "GetProhibited"})
+                else:
+                    with open(f"{D}/device-pub.pem", "rb") as f:
+                        send_plist(conn, {"Request": "GetValue", "Value": f.read()})
             else:
                 send_plist(conn, {"Request": "GetValue", "Value": VALUES.get(key, "")})
         elif r == "Pair":
@@ -359,6 +383,7 @@ def serve_syslog(conn):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 62078
+    print(f"mock: pair mode = {PAIR_MODE}", flush=True)
     state = AfcState()
     threading.Thread(
         target=listen_loop,
