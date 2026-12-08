@@ -443,14 +443,15 @@ struct Variant {
     minimal: bool,
     cv_sha256: bool,
     chacha_only: bool,
+    swgcm: bool,
 }
 
 const VARIANTS: [Variant; 5] = [
-    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
-    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
-    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false },
-    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false, chacha_only: false },
-    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false, chacha_only: false },
+    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
+    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
+    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
+    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
+    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false, chacha_only: false, swgcm: false },
 ];
 
 /// tls-h's variant (TLS-DESK §8): baseline in every field;
@@ -466,6 +467,7 @@ const VARIANT_TLS_H: Variant = Variant {
     minimal: false,
     cv_sha256: true,
     chacha_only: false,
+    swgcm: false,
 };
 
 /// tls-i's variant (TLS-DESK §10): the KAT field run convicted
@@ -483,6 +485,24 @@ const VARIANT_TLS_I: Variant = Variant {
     minimal: false,
     cv_sha256: false,
     chacha_only: true,
+    swgcm: false,
+};
+
+/// tls-j's variant (TLS-DESK §11): the device refused ChaCha at
+/// the hello, so AES has to work instead — the provider offers
+/// ring's two RSA AES-GCM suites rebuilt on the software AEAD in
+/// crate::swgcm. build_config tells it apart solely by `swgcm`.
+/// Kept out of VARIANTS; runs hand-driven like tls-g/h/i.
+const VARIANT_TLS_J: Variant = Variant {
+    tag: "tls-j",
+    desc: "switch (j): software AES-GCM suites only (ring AES path convicted by KAT)",
+    tls12_only: false,
+    with_root: false,
+    no_sni: false,
+    minimal: false,
+    cv_sha256: false,
+    chacha_only: false,
+    swgcm: true,
 };
 
 // v0.1.7 (TLS-DESK §8): forcing the CertificateVerify scheme.
@@ -542,6 +562,164 @@ impl rustls::crypto::KeyProvider for CvSha256KeyProvider {
 }
 
 static CV_SHA256_KEY_PROVIDER: CvSha256KeyProvider = CvSha256KeyProvider;
+
+// ---------------------------------------------------------------------------
+// v0.1.12 (TLS-DESK §11): software AES-GCM AEAD for rustls,
+// mirroring ring's GcmAlgorithm line for line — the only swap is
+// the AEAD core (crate::swgcm instead of ring::aead), because
+// ring's AES hardware path computes garbage inside iSH while the
+// device offers nothing but AES suites.
+
+use rustls::crypto::cipher::{
+    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter,
+    MessageEncrypter, Nonce as CipherNonce, OutboundOpaqueMessage, OutboundPlainMessage,
+    PrefixedPayload, Tls12AeadAlgorithm, UnsupportedOperationError, make_tls12_aad,
+};
+use rustls::ConnectionTrafficSecrets;
+
+struct SwGcmAlgorithm {
+    key_len: usize,
+}
+
+static SW_AES128_GCM: SwGcmAlgorithm = SwGcmAlgorithm { key_len: 16 };
+static SW_AES256_GCM: SwGcmAlgorithm = SwGcmAlgorithm { key_len: 32 };
+
+const SW_GCM_OVERHEAD: usize = 8 + 16; // explicit nonce + tag
+
+fn sw_gcm_iv(write_iv: &[u8], explicit: &[u8]) -> Iv {
+    let mut iv = [0u8; 12];
+    iv[..4].copy_from_slice(write_iv);
+    iv[4..].copy_from_slice(explicit);
+    Iv::new(iv)
+}
+
+impl Tls12AeadAlgorithm for SwGcmAlgorithm {
+    fn encrypter(
+        &self,
+        enc_key: AeadKey,
+        write_iv: &[u8],
+        explicit: &[u8],
+    ) -> Box<dyn MessageEncrypter> {
+        Box::new(SwGcmEncrypter {
+            key: enc_key.as_ref().to_vec(),
+            iv: sw_gcm_iv(write_iv, explicit),
+        })
+    }
+
+    fn decrypter(&self, dec_key: AeadKey, dec_iv: &[u8]) -> Box<dyn MessageDecrypter> {
+        let mut salt = [0u8; 4];
+        salt.copy_from_slice(dec_iv);
+        Box::new(SwGcmDecrypter {
+            key: dec_key.as_ref().to_vec(),
+            salt,
+        })
+    }
+
+    fn key_block_shape(&self) -> KeyBlockShape {
+        KeyBlockShape {
+            enc_key_len: self.key_len,
+            fixed_iv_len: 4,
+            explicit_nonce_len: 8,
+        }
+    }
+
+    fn extract_keys(
+        &self,
+        key: AeadKey,
+        write_iv: &[u8],
+        explicit: &[u8],
+    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        let iv = sw_gcm_iv(write_iv, explicit);
+        Ok(match self.key_len {
+            16 => ConnectionTrafficSecrets::Aes128Gcm { key, iv },
+            _ => ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+        })
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+}
+
+struct SwGcmEncrypter {
+    key: Vec<u8>,
+    iv: Iv,
+}
+
+impl MessageEncrypter for SwGcmEncrypter {
+    fn encrypt(
+        &mut self,
+        msg: OutboundPlainMessage<'_>,
+        seq: u64,
+    ) -> Result<OutboundOpaqueMessage, rustls::Error> {
+        let nonce = CipherNonce::new(&self.iv, seq).0;
+        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
+        let mut plain_buf = PrefixedPayload::with_capacity(msg.payload.len());
+        plain_buf.extend_from_chunks(&msg.payload);
+        let sealed = crate::swgcm::seal(&self.key, &nonce, &aad, plain_buf.as_ref());
+        let mut payload = PrefixedPayload::with_capacity(8 + sealed.len());
+        payload.extend_from_slice(&nonce[4..]);
+        payload.extend_from_slice(&sealed);
+        Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
+    }
+
+    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+        payload_len + SW_GCM_OVERHEAD
+    }
+}
+
+struct SwGcmDecrypter {
+    key: Vec<u8>,
+    salt: [u8; 4],
+}
+
+impl MessageDecrypter for SwGcmDecrypter {
+    fn decrypt<'a>(
+        &mut self,
+        mut msg: InboundOpaqueMessage<'a>,
+        seq: u64,
+    ) -> Result<InboundPlainMessage<'a>, rustls::Error> {
+        if msg.payload.len() < SW_GCM_OVERHEAD {
+            return Err(rustls::Error::DecryptError);
+        }
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&self.salt);
+        nonce[4..].copy_from_slice(&msg.payload[..8]);
+        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len() - SW_GCM_OVERHEAD);
+        let pt = crate::swgcm::open(&self.key, &nonce, &aad, &msg.payload[8..])
+            .ok_or(rustls::Error::DecryptError)?;
+        if pt.len() > 16384 {
+            return Err(rustls::Error::PeerSentOversizedRecord);
+        }
+        msg.payload[..pt.len()].copy_from_slice(&pt);
+        msg.payload.truncate(pt.len());
+        Ok(msg.into_plain_message())
+    }
+}
+
+/// Rebuild one of ring's TLS 1.2 suites with the software AEAD:
+/// every field (suite id, hash, PRF, kx, sign schemes) is copied
+/// from the ring original; only `aead_alg` changes.
+fn sw_suite(
+    base: rustls::SupportedCipherSuite,
+    aead: &'static SwGcmAlgorithm,
+) -> rustls::SupportedCipherSuite {
+    let rustls::SupportedCipherSuite::Tls12(t) = base else {
+        unreachable!()
+    };
+    let leaked = Box::leak(Box::new(rustls::Tls12CipherSuite {
+        common: rustls::CipherSuiteCommon {
+            suite: t.common.suite,
+            hash_provider: t.common.hash_provider,
+            confidentiality_limit: t.common.confidentiality_limit,
+        },
+        prf_provider: t.prf_provider,
+        kx: t.kx,
+        sign: t.sign,
+        aead_alg: aead,
+    }));
+    rustls::SupportedCipherSuite::Tls12(leaked)
+}
 
 fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -622,6 +800,24 @@ fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConf
         rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| format!("chacha provider versions: {e:?}"))?
+    } else if v.swgcm {
+        // v0.1.12 (TLS-DESK §11): ring's provider shape, but the
+        // cipher suite list is exactly the two RSA AES-GCM suites
+        // rebuilt on the software AEAD; TLS 1.2 only.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![
+            sw_suite(
+                rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                &SW_AES256_GCM,
+            ),
+            sw_suite(
+                rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                &SW_AES128_GCM,
+            ),
+        ];
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| format!("swgcm provider versions: {e:?}"))?
     } else if v.tls12_only {
         rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
     } else {
@@ -2257,7 +2453,7 @@ fn manual_attempt(
 
 pub async fn run(args: &Args) -> i32 {
     init_tracing();
-    println!("== eiliash probe --diag: measurement mode round 8 (TLS-DESK §10) ==");
+    println!("== eiliash probe --diag: measurement mode round 9 (TLS-DESK §11) ==");
     println!("diag: target {}:{}", args.addr, args.port);
     let port = args.port;
     println!("diag: tracing -> stderr (filter $EILIASH_LOG, default debug); diag lines -> stdout");
@@ -2333,7 +2529,7 @@ pub async fn run(args: &Args) -> i32 {
     };
     println!("[seg] plaintext segment COMPLETE: StartSession accepted, EnableSessionSSL = true");
 
-    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight; h = single-write flight, CV forced to RSA_PKCS1_SHA256; i = single-write flight, ChaCha20-Poly1305 suites only) --");
+    println!("-- diag phase C: TLS A/B (baseline on phase B's connection; a/b/c/d on fresh connections; e = blocking io; f = delayed flight; g = single-write flight; h = single-write flight, CV forced to RSA_PKCS1_SHA256; i = single-write flight, ChaCha20-Poly1305 suites only; j = single-write flight, software AES-GCM suites only) --");
     println!("[bench] {}", rsa_sign_bench(&pairing));
     let mut results: Vec<String> = Vec::new();
     fn report(results: &mut Vec<String>, v: &Variant, r: &Result<String, String>) {
@@ -2407,6 +2603,32 @@ pub async fn run(args: &Args) -> i32 {
         println!("[tls-i io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
         print_flight_analysis("tls-i", &hs_bytes, hs_dropped);
         results.push(format!("tls-i={}", if r.is_ok() { "OK" } else { "FAILED" }));
+    }
+    // tls-j: hand-driven blocking io, tls-g's exact shape (flight
+    // in one write, sent bytes captured) with exactly one variable
+    // changed — the AES-GCM AEAD is the software implementation in
+    // crate::swgcm instead of ring's hardware path (TLS-DESK §11).
+    {
+        let addr = args.addr;
+        let pairing_j = pairing.clone();
+        let (r, events, hs_sent, hs_recv, hs_bytes, hs_dropped, timing) =
+            match tokio::task::spawn_blocking(move || manual_attempt(addr, port, &pairing_j, 0, true, "tls-j", &VARIANT_TLS_J)).await {
+                Ok(v) => v,
+                Err(e) => (Err(format!("blocking task: {e:?}")), Vec::new(), 0, 0, Vec::new(), 0, Vec::new()),
+            };
+        match &r {
+            Ok(msg) => println!("[tls-j] manual io, software AES-GCM suites only, flight in one write: {msg}"),
+            Err(e) => println!("[tls-j] manual io, software AES-GCM suites only, flight in one write: FAILED: {e}"),
+        }
+        for ev in &events {
+            println!("[tls-j io] {ev}");
+        }
+        for t in &timing {
+            println!("{t}");
+        }
+        println!("[tls-j io] handshake totals: sent {hs_sent} bytes, received {hs_recv} bytes");
+        print_flight_analysis("tls-j", &hs_bytes, hs_dropped);
+        results.push(format!("tls-j={}", if r.is_ok() { "OK" } else { "FAILED" }));
     }
     // tls-f: hand-driven blocking io, baseline config, client flight
     // held back 2000 ms after the server flight (TLS-DESK §7).

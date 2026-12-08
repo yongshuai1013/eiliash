@@ -26,6 +26,7 @@ use idevice::services::lockdown::LockdownClient;
 
 mod diag;
 mod kat;
+mod swgcm;
 
 const DEFAULT_ADDR: &str = "10.7.0.1";
 const DEFAULT_SERVICE: &str = "com.apple.mobile.installation_proxy";

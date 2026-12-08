@@ -92,6 +92,33 @@ fn test_chacha(s: &mut Score) {
     }
 }
 
+fn test_swgcm(s: &mut Score) {
+    // v0.1.12 (TLS-DESK §11): the hand-rolled software AES-GCM.
+    // The two zero vectors are the same fixed inputs (and hence
+    // the same expected outputs) as the ring AEAD items above;
+    // the third carries AAD and a 64-byte input (expected output
+    // produced by OpenSSL on the build host) and round-trips
+    // through open().
+    let out = crate::swgcm::seal(&[0u8; 16], &[0u8; 12], &[], &[0u8; 16]);
+    s.check("sw aes-128-gcm seal", &out,
+        "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf");
+    let out = crate::swgcm::seal(&[0u8; 32], &[0u8; 12], &[], &[0u8; 16]);
+    s.check("sw aes-256-gcm seal", &out,
+        "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
+    let key: Vec<u8> = (0u8..32).collect();
+    let mut nonce = [0u8; 12];
+    nonce[7] = 0x4a;
+    let pt: Vec<u8> = (0u8..64).collect();
+    let sealed = crate::swgcm::seal(&key, &nonce, b"eiliash-aad", &pt);
+    s.check("sw aes-256-gcm seal (aad)", &sealed,
+        "7599d032887a5d295bb9341c32b685e2803cc62a585ac0b74c173890d69eb104a60c85b1b97a6dedad94523f614890956d7e7c8f5d68677ad2cd7f7697ea2e0c33834583440165e90d880842d0d63cf1");
+    let want_pt: String = (0u8..64).map(|i| format!("{i:02x}")).collect();
+    match crate::swgcm::open(&key, &nonce, b"eiliash-aad", &sealed) {
+        Some(back) => s.check("sw aes-256-gcm open (aad)", &back, &want_pt),
+        None => s.fail("sw aes-256-gcm open (aad)", "tag rejected"),
+    }
+}
+
 const P256_PEER_PUB: &str = "049c1d937d8b7d06acc64fd6804726f072a622da9d67947ee8551d33bcec50d85d1c891803b33210c1aab63f8e46027809530861c3dbf230b122440e268d0bdbce";
 const ECDSA_SIG: &str = "8b9ddc6f9494f6bb45ff6996eab9e58e12c92e8794672a63fa8c7c0a313f0c5a38912f6d7c70576eb9b5ce517dcd74002880dbb0288b2247b5f0980219e292b9";
 const ECDSA_MSG: &[u8] = b"eiliash kat ecdsa vector v1";
@@ -226,6 +253,7 @@ pub fn run() -> i32 {
     test_hashes(&mut s);
     test_aead(&mut s);
     test_chacha(&mut s);
+    test_swgcm(&mut s);
     test_ecdh(&mut s);
     test_ecdsa(&mut s);
     test_prf(&mut s);
