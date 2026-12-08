@@ -9,13 +9,17 @@ Same classic-lockdown framing as tests/mock_lockdownd.py, but:
   talking to the service ports, so serving must be concurrent),
 - TLS capped at 1.2, mirroring what the real iOS 15 lockdownd negotiates,
 - StartService answers per service with the Phase 2 mock ports and
-  EnableServiceSSL False (com.apple.afc -> AFC_PORT, installation_proxy
+  EnableServiceSSL True (com.apple.afc -> AFC_PORT, installation_proxy
   -> PROXY_PORT; anything else keeps the legacy 43210/True answer),
+  matching the real device's v0.3.0 field answer,
 - a minimal AFC server (CFA6LPAA packets, in-memory files): MakeDir /
   FileOpen / Write / FileClose / GetFileInfo, printing the received
   size + sha256 when a file is closed,
 - a minimal installation_proxy server: on Install it streams
-  PercentComplete 50 (Status Installing) then Status Complete.
+  PercentComplete 50 (Status Installing) then Status Complete,
+- both service listeners wrap each accepted connection in TLS with
+  the mock device certificate before running their protocol (the
+  v0.3.1 service-layer TLS), and log the connection as tls=True.
 Run it in the background, then run the diag/probe/install against
 127.0.0.1 on the chosen lockdown port.
 """
@@ -91,7 +95,7 @@ def serve(conn):
                 send_plist(conn, {
                     "Service": svc,
                     "Port": SERVICE_PORTS[svc],
-                    "EnableServiceSSL": False,
+                    "EnableServiceSSL": True,
                 })
             else:
                 send_plist(conn, {
@@ -212,7 +216,19 @@ def serve_afc(conn, state):
             afc_status(conn, 1, packet_num)
 
 
-def listen_loop(port, handler, name):
+def service_ctx():
+    """TLS context for the Phase 2 service ports: same device cert
+    and shape as the lockdown upgrade (client cert optional, TLS 1.2
+    cap) — the real device's services present the device identity."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f"{D}/device.pem", f"{D}/device-key.pem")
+    ctx.verify_mode = ssl.CERT_OPTIONAL
+    ctx.load_verify_locations(cafile=f"{D}/root.pem")
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def listen_loop(port, handler, name, ctx=None):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -223,6 +239,13 @@ def listen_loop(port, handler, name):
 
         def run(c=conn):
             try:
+                if ctx is not None:
+                    c = ctx.wrap_socket(c, server_side=True)
+                    print(
+                        f"mock: {name} connection tls=True, client cert presented:"
+                        f" {bool(c.getpeercert())}",
+                        flush=True,
+                    )
                 handler(c)
             except Exception as e:  # noqa: BLE001
                 print(f"mock: {name} connection ended: {e!r}", flush=True)
@@ -254,12 +277,14 @@ def serve_proxy(conn):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 62078
     state = AfcState()
+    ctx = service_ctx()
     threading.Thread(
-        target=listen_loop, args=(AFC_PORT, lambda c: serve_afc(c, state), "afc"),
+        target=listen_loop,
+        args=(AFC_PORT, lambda c: serve_afc(c, state), "afc", ctx),
         daemon=True,
     ).start()
     threading.Thread(
-        target=listen_loop, args=(PROXY_PORT, serve_proxy, "proxy"), daemon=True
+        target=listen_loop, args=(PROXY_PORT, serve_proxy, "proxy", ctx), daemon=True
     ).start()
     listen_loop(port, serve, "lockdown")
 
