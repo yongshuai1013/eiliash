@@ -69,6 +69,22 @@
 //!   [svc-afc-chain] — a fresh AFC connection whose handshake
 //!     uses VARIANT_TLS_JC (tls-j in every field except
 //!     with_root), then the usual first exchange, no delay.
+//!
+//! v0.3.5: the v0.3.4 field run closed the chain cell too —
+//! leaf+root died in the same shape ([svc-afc-chain]
+//! get_file_info UnexpectedEof), the fifth falsified hypothesis
+//! on this connection class. One concrete difference remains
+//! between this client and every client that works against the
+//! real device: the TLS version. The session connection
+//! tolerates our forced 1.2 (software AEAD has no 1.3 suites to
+//! offer); the service terminators may not. One new section:
+//!   [svc-afc13] — a fresh AFC connection whose handshake uses
+//!     VARIANT_TLS_K (tls-j plus TLS 1.3 AES-GCM suites rebuilt
+//!     on the same software AEAD, versions 1.3 + 1.2 offered),
+//!     then the usual first exchange, no delay. The negotiated
+//!     version is printed: TLSv1_3 with a device status reply
+//!     acquits 1.2 itself; TLSv1_3 with the same death closes
+//!     the version cell as well.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -84,6 +100,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::diag::{
     build_config, prod_open, Phase1Mode, ProdSession, Variant, VARIANT_TLS_J, VARIANT_TLS_JC,
+    VARIANT_TLS_K,
 };
 use crate::install::{recv_dict, send_dict};
 
@@ -128,9 +145,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// build_config handshake, same "Device" server name — only the
 /// reporting differs (the negotiated version/cipher are read off
 /// the TlsStream before it is boxed). Every section passes
-/// &VARIANT_TLS_J (install's exact config) except [svc-afc-chain],
-/// which passes &VARIANT_TLS_JC — the one-variable contrast is the
-/// point of that section.
+/// &VARIANT_TLS_J (install's exact config) except [svc-afc-chain]
+/// (&VARIANT_TLS_JC) and [svc-afc13] (&VARIANT_TLS_K) — the
+/// one-variable contrast is the point of those sections.
 async fn connect_service_measured(
     pairing: &PairingFile,
     addr: IpAddr,
@@ -468,6 +485,70 @@ async fn afc_chain_probe(
     Ok(session)
 }
 
+/// [svc-afc13] (v0.3.5): a fourth, fresh AFC connection whose
+/// handshake offers TLS 1.3 + 1.2 — VARIANT_TLS_K, tls-j in
+/// every field except the protocol versions and the two added
+/// TLS 1.3 software AES-GCM suites. No delay, leaf-only chain:
+/// the single variable against [svc-afc] is the version on
+/// offer. The negotiated line says which version the device
+/// picked; the get_file_info Result says whether the connection
+/// then lived.
+async fn afc13_probe(
+    session: ProdSession,
+    pairing: &PairingFile,
+    addr: IpAddr,
+) -> Result<ProdSession, i32> {
+    let (session, res) = svc_start_service(session, AFC_SERVICE).await?;
+    let (port, ssl) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[svc-afc13] StartService {AFC_SERVICE}: FAILED: {e}");
+            return Ok(session);
+        }
+    };
+    println!(
+        "[svc-afc13] StartService {AFC_SERVICE}: ok (port {port}, {})",
+        if ssl { "TLS" } else { "plaintext" }
+    );
+    let conn = match connect_service_measured(pairing, addr, port, ssl, &VARIANT_TLS_K).await {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[svc-afc13] connect: FAILED: {e}");
+            return Ok(session);
+        }
+    };
+    if let Some(n) = &conn.negotiated {
+        println!("[svc-afc13] service TLS negotiated: {n}");
+    }
+    println!(
+        "[svc-afc13] client offers: TLS 1.3 + 1.2 (variant tls-k; software AES-GCM suites in both versions; all other fields = tls-j)"
+    );
+    let idev = Idevice::new(conn.stream, "eiliash");
+    let mut afc = AfcClient::new(idev);
+    let alive = match afc.get_file_info("PublicStaging").await {
+        Ok(info) => {
+            println!(
+                "[svc-afc13] get_file_info(\"PublicStaging\") -> Ok(size = {}, blocks = {}, st_ifmt = {})",
+                info.size, info.blocks, info.st_ifmt
+            );
+            true
+        }
+        Err(e) => {
+            println!("[svc-afc13] get_file_info(\"PublicStaging\") -> Err({e:?})");
+            !afc_transport_dead(&e)
+        }
+    };
+    if !alive {
+        println!("[svc-afc13] connection dead after get_file_info; mk_dir skipped");
+        return Ok(session);
+    }
+    match afc.mk_dir("PublicStaging").await {
+        Ok(()) => println!("[svc-afc13] mk_dir(\"PublicStaging\") -> Ok"),
+        Err(e) => println!("[svc-afc13] mk_dir(\"PublicStaging\") -> Err({e:?})"),
+    }
+    Ok(session)
+}
+
 /// [svc-syslog]: com.apple.syslog_relay pushes its stream without
 /// being asked, so one timed read is the whole measurement: bytes
 /// arriving means a service connection carried application data
@@ -559,7 +640,7 @@ async fn session_check(session: ProdSession) -> Result<ProdSession, i32> {
 }
 
 pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16) -> i32 {
-    println!("[svcprobe] measurement only (v0.3.4): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
+    println!("[svcprobe] measurement only (v0.3.5): session, then [svc-afc] (+[svc-cert]) / [svc-proxy] / [svc-afc-delay] / [svc-afc-chain] / [svc-afc13] / [svc-syslog] / [svc-session]; a failed probe is data, not an abort");
 
     // Step 1: the Phase 1 session, install's [1/5] path verbatim
     // (prod_open prints the [1/5] line itself, SessionID included).
@@ -591,6 +672,10 @@ pub(crate) async fn run_svcprobe(pairing: &PairingFile, addr: IpAddr, port: u16)
         Err(code) => return code,
     };
     let session = match afc_chain_probe(session, pairing, addr).await {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let session = match afc13_probe(session, pairing, addr).await {
         Ok(s) => s,
         Err(code) => return code,
     };

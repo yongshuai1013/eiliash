@@ -444,14 +444,15 @@ pub(crate) struct Variant {
     cv_sha256: bool,
     chacha_only: bool,
     swgcm: bool,
+    swgcm13: bool,
 }
 
 const VARIANTS: [Variant; 5] = [
-    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
-    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
-    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
-    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false },
-    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false, chacha_only: false, swgcm: false },
+    Variant { tag: "tls-0", desc: "baseline = idevice shape (leaf chain, SNI 'Device', TLS 1.2+1.3)", tls12_only: false, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false, swgcm13: false },
+    Variant { tag: "tls-a", desc: "switch (a): TLS 1.2 only", tls12_only: true, with_root: false, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false, swgcm13: false },
+    Variant { tag: "tls-b", desc: "switch (b): client chain = leaf + root", tls12_only: false, with_root: true, no_sni: false, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false, swgcm13: false },
+    Variant { tag: "tls-c", desc: "switch (c): no SNI (IP-literal server name)", tls12_only: false, with_root: false, no_sni: true, minimal: false, cv_sha256: false, chacha_only: false, swgcm: false, swgcm13: false },
+    Variant { tag: "tls-d", desc: "switch (d): minimal hello (TLS 1.2, ECDHE-RSA/ECDSA AES-128-GCM only, kx SECP256R1 only, RSA sig-algs only, resumption off)", tls12_only: true, with_root: false, no_sni: false, minimal: true, cv_sha256: false, chacha_only: false, swgcm: false, swgcm13: false },
 ];
 
 /// tls-h's variant (TLS-DESK §8): baseline in every field;
@@ -468,6 +469,7 @@ const VARIANT_TLS_H: Variant = Variant {
     cv_sha256: true,
     chacha_only: false,
     swgcm: false,
+    swgcm13: false,
 };
 
 /// tls-i's variant (TLS-DESK §10): the KAT field run convicted
@@ -486,6 +488,7 @@ const VARIANT_TLS_I: Variant = Variant {
     cv_sha256: false,
     chacha_only: true,
     swgcm: false,
+    swgcm13: false,
 };
 
 /// tls-j's variant (TLS-DESK §11): the device refused ChaCha at
@@ -503,6 +506,7 @@ pub(crate) const VARIANT_TLS_J: Variant = Variant {
     cv_sha256: false,
     chacha_only: false,
     swgcm: true,
+    swgcm13: false,
 };
 
 /// tls-jc's variant (v0.3.4, svcprobe [svc-afc-chain]): tls-j's
@@ -525,6 +529,33 @@ pub(crate) const VARIANT_TLS_JC: Variant = Variant {
     cv_sha256: false,
     chacha_only: false,
     swgcm: true,
+    swgcm13: false,
+};
+
+/// tls-k's variant (v0.3.5, svcprobe [svc-afc13]): tls-j in
+/// every field except the two the version cell turns on —
+/// build_config tells it apart solely by `swgcm13`: the provider
+/// adds the two TLS 1.3 AES-GCM suites rebuilt on the same
+/// software AEAD (HKDF via HkdfUsingHmac over ring HMAC), and the
+/// offered protocol versions become [1.3, 1.2]. The v0.3.2–v0.3.4
+/// field runs closed every other measured cell on service
+/// connections (daemon, negotiation shape, peer identity, race,
+/// chain shape); the one concrete difference left between this
+/// client and every client that works against the real device
+/// is the TLS version — the session connection tolerates our
+/// forced 1.2, the service terminators may not. Kept out of
+/// VARIANTS; only svcprobe's 1.3 section builds a config from it.
+pub(crate) const VARIANT_TLS_K: Variant = Variant {
+    tag: "tls-k",
+    desc: "switch (k): tls-j + TLS 1.3 software AES-GCM suites (versions 1.3 + 1.2 offered)",
+    tls12_only: false,
+    with_root: false,
+    no_sni: false,
+    minimal: false,
+    cv_sha256: false,
+    chacha_only: false,
+    swgcm: false,
+    swgcm13: true,
 };
 
 // v0.1.7 (TLS-DESK §8): forcing the CertificateVerify scheme.
@@ -595,7 +626,8 @@ static CV_SHA256_KEY_PROVIDER: CvSha256KeyProvider = CvSha256KeyProvider;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter,
     MessageEncrypter, Nonce as CipherNonce, OutboundOpaqueMessage, OutboundPlainMessage,
-    PrefixedPayload, Tls12AeadAlgorithm, UnsupportedOperationError, make_tls12_aad,
+    PrefixedPayload, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError,
+    make_tls12_aad, make_tls13_aad,
 };
 use rustls::ConnectionTrafficSecrets;
 
@@ -743,6 +775,199 @@ fn sw_suite(
     rustls::SupportedCipherSuite::Tls12(leaked)
 }
 
+// ---------------------------------------------------------------------------
+// v0.3.5: TLS 1.3 on the same software AEAD. The 1.3 suites need
+// an HKDF provider; rustls's documented assembly is
+// crypto::tls13::HkdfUsingHmac over a crypto::hmac::Hmac. rustls's
+// own ring-backed Hmac is pub(crate), so the identical thin
+// wrapper is assembled here from the ring crate directly (ring is
+// already a dependency; SHA/HMAC are KAT-clean inside iSH).
+
+struct SwHmac(&'static ring::hmac::Algorithm);
+
+static SW_HMAC_SHA256: SwHmac = SwHmac(&ring::hmac::HMAC_SHA256);
+static SW_HMAC_SHA384: SwHmac = SwHmac(&ring::hmac::HMAC_SHA384);
+
+impl rustls::crypto::hmac::Hmac for SwHmac {
+    fn with_key(&self, key: &[u8]) -> Box<dyn rustls::crypto::hmac::Key> {
+        Box::new(SwHmacKey(ring::hmac::Key::new(*self.0, key)))
+    }
+
+    fn hash_output_len(&self) -> usize {
+        self.0.digest_algorithm().output_len()
+    }
+}
+
+struct SwHmacKey(ring::hmac::Key);
+
+impl rustls::crypto::hmac::Key for SwHmacKey {
+    fn sign_concat(
+        &self,
+        first: &[u8],
+        middle: &[&[u8]],
+        last: &[u8],
+    ) -> rustls::crypto::hmac::Tag {
+        let mut ctx = ring::hmac::Context::with_key(&self.0);
+        ctx.update(first);
+        for d in middle {
+            ctx.update(d);
+        }
+        ctx.update(last);
+        rustls::crypto::hmac::Tag::new(ctx.sign().as_ref())
+    }
+
+    fn tag_len(&self) -> usize {
+        self.0.algorithm().digest_algorithm().output_len()
+    }
+}
+
+/// The HKDF providers backing the tls-k suites — also what kat's
+/// RFC 8448 item derives its traffic keys through, so the KAT
+/// exercises the exact objects the handshake will use.
+pub(crate) static SW_HKDF_SHA256: rustls::crypto::tls13::HkdfUsingHmac<'static> =
+    rustls::crypto::tls13::HkdfUsingHmac(&SW_HMAC_SHA256);
+pub(crate) static SW_HKDF_SHA384: rustls::crypto::tls13::HkdfUsingHmac<'static> =
+    rustls::crypto::tls13::HkdfUsingHmac(&SW_HMAC_SHA384);
+
+/// HKDF-Expand-Label (RFC 8446 §7.1): the info is the serialized
+/// HkdfLabel — uint16 output length, then "tls13 " + label and
+/// the context, each as a length-prefixed opaque.
+pub(crate) fn hkdf_expand_label(
+    expander: &dyn rustls::crypto::tls13::HkdfExpander,
+    label: &[u8],
+    context: &[u8],
+    output: &mut [u8],
+) -> Result<(), rustls::crypto::tls13::OutputLengthError> {
+    let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1 + context.len());
+    info.extend_from_slice(&(output.len() as u16).to_be_bytes());
+    info.push((6 + label.len()) as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label);
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    expander.expand_slice(&[&info], output)
+}
+
+struct SwGcm13Encrypter {
+    key: Vec<u8>,
+    iv: Iv,
+}
+
+impl MessageEncrypter for SwGcm13Encrypter {
+    fn encrypt(
+        &mut self,
+        msg: OutboundPlainMessage<'_>,
+        seq: u64,
+    ) -> Result<OutboundOpaqueMessage, rustls::Error> {
+        let total_len = self.encrypted_payload_len(msg.payload.len());
+        let nonce = CipherNonce::new(&self.iv, seq).0;
+        let aad = make_tls13_aad(total_len);
+        let mut plain = PrefixedPayload::with_capacity(msg.payload.len() + 1);
+        plain.extend_from_chunks(&msg.payload);
+        plain.extend_from_slice(&msg.typ.to_array());
+        let sealed = crate::swgcm::seal(&self.key, &nonce, &aad, plain.as_ref());
+        let mut payload = PrefixedPayload::with_capacity(sealed.len());
+        payload.extend_from_slice(&sealed);
+        Ok(OutboundOpaqueMessage::new(
+            rustls::ContentType::ApplicationData,
+            // All TLS 1.3 records carry the TLSv1_2 legacy version
+            // (RFC 8446 §5.1), exactly as ring's encrypter emits.
+            rustls::ProtocolVersion::TLSv1_2,
+            payload,
+        ))
+    }
+
+    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+        payload_len + 1 + 16 // inner content type + tag
+    }
+}
+
+struct SwGcm13Decrypter {
+    key: Vec<u8>,
+    iv: Iv,
+}
+
+impl MessageDecrypter for SwGcm13Decrypter {
+    fn decrypt<'a>(
+        &mut self,
+        mut msg: InboundOpaqueMessage<'a>,
+        seq: u64,
+    ) -> Result<InboundPlainMessage<'a>, rustls::Error> {
+        if msg.payload.len() < 16 {
+            return Err(rustls::Error::DecryptError);
+        }
+        let nonce = CipherNonce::new(&self.iv, seq).0;
+        let aad = make_tls13_aad(msg.payload.len());
+        let pt = crate::swgcm::open(&self.key, &nonce, &aad, &msg.payload)
+            .ok_or(rustls::Error::DecryptError)?;
+        msg.payload[..pt.len()].copy_from_slice(&pt);
+        msg.payload.truncate(pt.len());
+        msg.into_tls13_unpadded_message()
+    }
+}
+
+impl Tls13AeadAlgorithm for SwGcmAlgorithm {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
+        Box::new(SwGcm13Encrypter {
+            key: key.as_ref().to_vec(),
+            iv,
+        })
+    }
+
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
+        Box::new(SwGcm13Decrypter {
+            key: key.as_ref().to_vec(),
+            iv,
+        })
+    }
+
+    fn key_len(&self) -> usize {
+        self.key_len
+    }
+
+    fn extract_keys(
+        &self,
+        key: AeadKey,
+        iv: Iv,
+    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        Ok(match self.key_len {
+            16 => ConnectionTrafficSecrets::Aes128Gcm { key, iv },
+            _ => ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+        })
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+}
+
+/// Rebuild one of ring's TLS 1.3 suites on the software AEAD:
+/// `common` (suite id, hash, confidentiality limit) is copied
+/// from the ring original; `hkdf_provider` is the HkdfUsingHmac
+/// over ring HMAC above; `quic` is None — there is no QUIC here,
+/// and ring's QUIC key builder would point back at the convicted
+/// hardware AEAD.
+fn sw_suite13(
+    base: rustls::SupportedCipherSuite,
+    aead: &'static SwGcmAlgorithm,
+    hkdf: &'static dyn rustls::crypto::tls13::Hkdf,
+) -> rustls::SupportedCipherSuite {
+    let rustls::SupportedCipherSuite::Tls13(t) = base else {
+        unreachable!()
+    };
+    let leaked = Box::leak(Box::new(rustls::Tls13CipherSuite {
+        common: rustls::CipherSuiteCommon {
+            suite: t.common.suite,
+            hash_provider: t.common.hash_provider,
+            confidentiality_limit: t.common.confidentiality_limit,
+        },
+        hkdf_provider: hkdf,
+        aead_alg: aead,
+        quic: None,
+    }));
+    rustls::SupportedCipherSuite::Tls13(leaked)
+}
+
 pub(crate) fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls::ClientConfig, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
@@ -822,6 +1047,38 @@ pub(crate) fn build_config(pairing: &PairingFile, v: &Variant) -> Result<rustls:
         rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| format!("chacha provider versions: {e:?}"))?
+    } else if v.swgcm13 {
+        // v0.3.5: tls-k — ring's provider shape; the cipher suite
+        // list is tls-j's two software TLS 1.2 suites plus the two
+        // TLS 1.3 AES-GCM suites rebuilt on the same software
+        // AEAD (HKDF via HkdfUsingHmac over ring HMAC); protocol
+        // versions 1.3 + 1.2. The 1.3 record path runs
+        // crate::swgcm through SwGcmAlgorithm's Tls13AeadAlgorithm
+        // impl — ring's AES-GCM is never offered in any version.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![
+            sw_suite13(
+                rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                &SW_AES256_GCM,
+                &SW_HKDF_SHA384,
+            ),
+            sw_suite13(
+                rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                &SW_AES128_GCM,
+                &SW_HKDF_SHA256,
+            ),
+            sw_suite(
+                rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                &SW_AES256_GCM,
+            ),
+            sw_suite(
+                rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                &SW_AES128_GCM,
+            ),
+        ];
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| format!("swgcm13 provider versions: {e:?}"))?
     } else if v.swgcm {
         // v0.1.12 (TLS-DESK §11): ring's provider shape, but the
         // cipher suite list is exactly the two RSA AES-GCM suites

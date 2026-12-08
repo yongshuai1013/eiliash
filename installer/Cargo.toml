@@ -1,6 +1,6 @@
 [package]
 name = "eiliash"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "eiliash: our own on-device installer shell (classic lockdown, iSH first)"
 license = "MIT"

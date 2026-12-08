@@ -119,6 +119,46 @@ fn test_swgcm(s: &mut Score) {
     }
 }
 
+fn test_tls13_rfc8448(s: &mut Score) {
+    // v0.3.5: the TLS 1.3 cell (RFC 8448 §3, client Finished).
+    // client_handshake_traffic_secret -> traffic key/iv via
+    // HKDF-Expand-Label driven through diag's SW_HKDF_SHA256 —
+    // the HkdfUsingHmac over ring HMAC that backs the tls-k
+    // suites — then a swgcm seal of Finished||0x16 under the
+    // record-header AAD, sequence 0 (nonce = iv). Expected key,
+    // iv and record are the RFC's printed values; the
+    // transcription was cross-checked against Node/OpenSSL on
+    // the build host before it landed here.
+    use rustls::crypto::tls13::{Hkdf, OkmBlock};
+    let name = "tls13 rfc8448 aes-128-gcm record";
+    let secret = unhex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21");
+    let expander = crate::diag::SW_HKDF_SHA256.expander_for_okm(&OkmBlock::new(&secret));
+    let mut key = [0u8; 16];
+    let mut iv = [0u8; 12];
+    if crate::diag::hkdf_expand_label(expander.as_ref(), b"key", b"", &mut key).is_err() {
+        return s.fail(name, "hkdf expand \"key\" errored");
+    }
+    if crate::diag::hkdf_expand_label(expander.as_ref(), b"iv", b"", &mut iv).is_err() {
+        return s.fail(name, "hkdf expand \"iv\" errored");
+    }
+    println!("[kat]   tls13 rfc8448 derived key {}", hex(&key));
+    println!("[kat]   tls13 rfc8448 derived iv  {}", hex(&iv));
+    if hex(&key) != "dbfaa693d1762c5b666af5d950258d01" {
+        return s.fail(name, "derived key mismatch (HKDF wiring)");
+    }
+    if hex(&iv) != "5bd3c71b836e0b76bb73265f" {
+        return s.fail(name, "derived iv mismatch (HKDF wiring)");
+    }
+    let mut pt = unhex("14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61");
+    pt.push(0x16); // TLSInnerPlaintext content type: handshake
+    let aad: [u8; 5] = [0x17, 0x03, 0x03, 0x00, 0x35];
+    let sealed = crate::swgcm::seal(&key, &iv, &aad, &pt);
+    let mut record = aad.to_vec();
+    record.extend_from_slice(&sealed);
+    s.check(name, &record,
+        "170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546");
+}
+
 const P256_PEER_PUB: &str = "049c1d937d8b7d06acc64fd6804726f072a622da9d67947ee8551d33bcec50d85d1c891803b33210c1aab63f8e46027809530861c3dbf230b122440e268d0bdbce";
 const ECDSA_SIG: &str = "8b9ddc6f9494f6bb45ff6996eab9e58e12c92e8794672a63fa8c7c0a313f0c5a38912f6d7c70576eb9b5ce517dcd74002880dbb0288b2247b5f0980219e292b9";
 const ECDSA_MSG: &[u8] = b"eiliash kat ecdsa vector v1";
@@ -254,6 +294,7 @@ pub fn run() -> i32 {
     test_aead(&mut s);
     test_chacha(&mut s);
     test_swgcm(&mut s);
+    test_tls13_rfc8448(&mut s);
     test_ecdh(&mut s);
     test_ecdsa(&mut s);
     test_prf(&mut s);
