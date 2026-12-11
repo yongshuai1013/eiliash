@@ -1,0 +1,35 @@
+name: build-arm64
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-arm64.yml"
+      - "installer/**"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          rustup target add aarch64-unknown-linux-musl
+      - name: build
+        working-directory: installer
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+        run: cargo build --release --target aarch64-unknown-linux-musl
+      - name: package
+        run: |
+          mkdir -p out
+          cp installer/target/aarch64-unknown-linux-musl/release/eiliash out/eiliash-arm64
+          file out/eiliash-arm64
+          ls -l out/eiliash-arm64
+          sha256sum out/eiliash-arm64 | tee out/eiliash-arm64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eiliash-arm64
+          path: out/
