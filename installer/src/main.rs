@@ -85,10 +85,11 @@ pub(crate) struct Args {
     pairing: PathBuf,
     addr: IpAddr,
     port: u16,
-    // Accepted for CLI compatibility; the v0.2.0 production ladder
-    // ends at the in-TLS StartSession and does not consume it.
-    #[allow(dead_code)]
+    // Explicit --service: probe continues past Phase 1 into the
+    // svcprobe measurement (StartService + service-connection TLS +
+    // first read; first section is com.apple.afc).
     service: String,
+    service_explicit: bool,
     diag: bool,
     // Recorded for completeness; the tee itself is installed from the
     // raw-argv scan (scan_log_setting) before parse_args runs.
@@ -105,6 +106,7 @@ fn parse_args() -> Args {
     let mut addr: IpAddr = DEFAULT_ADDR.parse().unwrap();
     let mut port: u16 = 62078;
     let mut service = DEFAULT_SERVICE.to_string();
+    let mut service_explicit = false;
     let mut diag = false;
     let mut log: Option<PathBuf> = None;
     let mut i = 2;
@@ -131,6 +133,7 @@ fn parse_args() -> Args {
             "--service" => {
                 i += 1;
                 service = argv.get(i).unwrap_or_else(|| usage()).clone();
+                service_explicit = true;
             }
             "--diag" => {
                 diag = true;
@@ -149,6 +152,7 @@ fn parse_args() -> Args {
         addr,
         port,
         service,
+        service_explicit,
         diag,
         log,
     }
@@ -520,6 +524,20 @@ async fn run_inner() -> i32 {
     let args = parse_args();
     if args.diag {
         return diag::run(&args).await;
+    }
+    if args.service_explicit {
+        // probe --service <name>: Phase 1 session, then the svcprobe
+        // measurement sections (StartService com.apple.afc first:
+        // service-connection TLS + first AFC read verdict lines).
+        println!("[probe] --service {}: continuing into svcprobe measurement", args.service);
+        let pairing = match PairingFile::read_from_file(&args.pairing) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("[1/4] pairing file: FAILED to read {}: {e}", args.pairing.display());
+                return 2;
+            }
+        };
+        return svcprobe::run_svcprobe(&pairing, args.addr, args.port).await;
     }
 
     // Rung 1: the pairing file.
